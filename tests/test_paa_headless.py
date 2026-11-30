@@ -577,6 +577,31 @@ class TestRunHeadless:
         result = run_headless(None, lambda s: HeadlessResult(text=s))
         assert result.text is None
 
+    def test_systemd_path_still_resolves_grok(self, tmp_path, monkeypatch):
+        """User service PATH is /usr/local/bin:/usr/bin. grok lives in ~/.grok/bin."""
+        grok_bin = tmp_path / 'grok-bin'
+        grok_bin.mkdir()
+        monkeypatch.setattr(
+            'harnesses.harness_user_bin_dirs',
+            lambda home=None: [str(grok_bin)],
+        )
+        systemd_path = '/usr/local/bin:/usr/bin'
+        monkeypatch.setenv('PATH', systemd_path)
+        plan = HeadlessPlan(
+            argv=['grok', '--version'],
+            env={'PATH': systemd_path, 'HOME': str(tmp_path)},
+            cwd='/tmp',
+            timeout=5,
+        )
+        with patch('subprocess.run') as mock_run:
+            mock_run.return_value = MagicMock(returncode=0, stdout='{}')
+            result = run_headless(
+                plan, lambda s: HeadlessResult(text='ok'), settings=Settings())
+        assert result.text == 'ok'
+        parts = mock_run.call_args.kwargs['env']['PATH'].split(os.pathsep)
+        assert str(grok_bin) in parts
+        assert parts.index(str(grok_bin)) < parts.index('/usr/bin')
+
     def test_cwd_none_without_settings_refuses_process_cwd(self):
         """plan.cwd is None + no settings → clear error, not process cwd."""
         plan = HeadlessPlan(argv=['true'], cwd=None, timeout=5)
@@ -607,7 +632,10 @@ class TestRunScanModelParity:
         assert argv[1] == '-p'
         assert '--output-format' in argv
         assert argv[argv.index('--model') + 1] == 'haiku'
-        assert args.kwargs.get('env') is None
+        env = args.kwargs.get('env')
+        assert env is not None
+        assert 'ANTHROPIC_BASE_URL' not in env
+        assert 'ANTHROPIC_AUTH_TOKEN' not in env
 
     def test_custom_provider(self):
         settings = Settings(
@@ -1367,7 +1395,9 @@ class TestGateToolPolicy:
         env = mock_run.call_args.kwargs['env']
         assert env['PAA_APPROVAL_SOCK'] == self.SOCK
         assert env['PAA_APPROVAL_TOKEN'] == self.TOKEN
-        assert env['PATH'] == os.environ['PATH']
+        # Spawn prepends harness installer bins; the service PATH is kept.
+        assert env['PATH'].endswith(os.environ['PATH'])
+        assert env['HOME'] == os.environ['HOME']
         assert mock_run.call_args.kwargs['timeout'] == 600
 
     @pytest.mark.parametrize('hid', ['claude', 'opencode', 'kimi'])

@@ -10,12 +10,36 @@
 //   { state: "working"|"waiting"|"done", event, cwd, ts, session }
 // (idle/stopped are derived by ProjectMan from process/zellij liveness.)
 //
-// DEFENSIVE BY DESIGN: opencode's event-type names have drifted across
-// versions (e.g. permission.asked vs permission.updated). The maps below
-// react to every spelling we've seen; an unrecognised event is simply
-// ignored. The plugin instance is per-directory — `input.directory`/
-// `worktree` is the cwd ProjectMan spawned opencode in — so the cwd is
-// taken from the closure, not parsed from events.
+// THIS IS THE V2 PLUGIN API (opencode >= 2.x). opencode 2.1.x hard-requires a
+// default export `{ id, setup(ctx) }`; V1-style `export const Name = async
+// ({directory, project}) => ({...})` plugins are REJECTED at load ("Plugin
+// must export a default definition") and never run — the 2026-10 status-dot
+// outage was exactly that: the logic below was fine, the entrypoint never
+// loaded. Hooks are registered through the plugin context; the event handler
+// became `ctx.event.subscribe()`.
+//
+// V2 EVENT VOCABULARY (live-captured 2026-10-27, opencode 2.1.3): the 1.x bus
+// event names are GONE. A turn is now: session.inbox.enqueued (prompt
+// admitted) → session.execution.started → session.step.started /
+// session.reasoning.* / session.text.* / session.tool.* → session.step.ended
+// → session.execution.succeeded|failed|interrupted. The class sets below
+// accept every spelling we've seen; anything unrecognised is ignored (and
+// logged once per type, so the next rename surfaces in the server log).
+//
+// PER-DIRECTORY ATTRIBUTION (2026-10-27): one shared background service hosts
+// EVERY project's sessions, and every plugin instance receives the WHOLE bus.
+// A handler that stamps its own dot for every event it sees makes all opencode
+// projects light up together (the "dots move together" bug). So a write only
+// happens when the event is PROVABLY ours:
+//   1. the event carries location.directory → it must equal this instance's
+//      directory; and/or
+//   2. the event carries a sessionID this instance has already mapped to a
+//      directory (learned from any event carrying both sessionID and
+//      location.directory).
+// Foreign or unattributable events are skipped — never stamped blind. The
+// typed hooks (tool/permission) carry only a sessionID and resolve the same
+// way. Trade-off: the first event of a session must be one carrying both
+// sessionID and location (session.inbox.enqueued is) or it is skipped.
 
 const fs = require("fs")
 const path = require("path")
@@ -30,62 +54,75 @@ const STATUS_DIR = path.join(os.homedir(), ".ProjectMan", "status")
 // event→state map turned all of it back into `working` (knock-on: closing an
 // idle project raised a false "Interrupt Active Work?"). Each layer kills one:
 //
-//   LAYER 1 — CLASS DEMOTION (any timescale). `session.updated` is session
-//   METADATA, not turn activity. opencode 1.16.2 titles a NEW session in a
-//   background LLM call after its first turn and emits a bare `session.updated`
-//   on completion — round-3a traced it at +78s after `session.idle` (2378
-//   samples; the session gained title "Alpha word response" at that frame),
-//   pool-latency-dependent and once per session. No fixed time window can cover
-//   a minute-scale event, so `session.updated` is simply NOT a working signal
-//   at any offset — it falls through to ignored, no write, no file touch.
+//   LAYER 1 — CLASS DEMOTION (any timescale). Session-METADATA events
+//   (`session.updated`, `session.renamed`, `session.instructions.updated`,
+//   `session.usage.updated`) are not turn activity. opencode titles a NEW
+//   session in a background LLM call after its first turn — no fixed time
+//   window can cover a minute-scale event, so these are simply NOT working
+//   signals at any offset — they fall through to ignored, no write.
 //
-//   LAYER 2 — TIME WINDOW (ms-scale only). MESSAGE-class events
-//   (`message.updated`, `message.part.updated`) DO mark real turns, but
-//   opencode also dribbles one out as a post-idle bookkeeping tail —
-//   `message.updated` at +20ms after `session.idle` in the round-2 trace
-//   (the round-2 411-sample evidence also saw `session.updated` at +12ms,
-//   now handled by layer 1). Idle-class events stamp `lastIdleAt`; message-
-//   class events inside IDLE_STICKY_MS of that stamp are the tail and are
-//   ignored. A genuine new turn arrives seconds-to-minutes later, well past
-//   the window. Time-based, not "ignore the next N events", because the tail
-//   shape varies between opencode versions (1.17.0 differs from 1.16.2).
+//   LAYER 2 — TIME WINDOW (ms-scale only). Turn-activity events DO mark real
+//   turns, but opencode also dribbles some out as a post-idle bookkeeping
+//   tail (e.g. a trailing `message.updated` at +20ms after idle on 1.x).
+//   Idle-class events stamp `lastIdleAt`; activity events inside
+//   IDLE_STICKY_MS of that stamp are the tail and are ignored. A genuine new
+//   turn arrives seconds-to-minutes later, well past the window.
 //
-// STRONG signals — a tool actually starting, a permission gate, `session.status`
-// flipping to busy — bypass both layers and clear the stamp.
-const IDLE_EVENTS = new Set(["session.idle", "session.compacted"])
-// NOTE the deliberate ABSENCE of `session.updated` here: it is layer-1
-// class-demoted (async title generation fires it ~+78s after idle on 1.16.2;
-// round-3a trace). Only message-class events mark working.
+// STRONG signals — execution start / prompt admission, a tool hook firing, or
+// a permission gate — bypass both layers and clear the stamp.
+const IDLE_EVENTS = new Set([
+  "session.idle",
+  "session.compacted",
+  "session.error",
+  // V2 execution lifecycle: per-turn end boundaries (a turn that finished,
+  // failed, or was interrupted). Idle-class: the agent stopped.
+  "session.execution.succeeded",
+  "session.execution.failed",
+  "session.execution.interrupted",
+])
+// NOTE the deliberate ABSENCE of session.updated/renamed/usage.updated/
+// instructions.updated here: layer-1 class-demoted (async title-gen etc.).
 const WEAK_WORKING_EVENTS = new Set([
+  // 1.x message-class.
   "message.updated",
   "message.part.updated",
+  "message.part.delta",
+  // V2 turn activity: steps, streaming chunks, tool lifecycle.
+  "session.step.started",
+  "session.step.chunk",
+  "session.reasoning.started",
+  "session.reasoning.delta",
+  "session.text.started",
+  "session.text.delta",
+  "session.tool.input.started",
+  "session.tool.input.ended",
+  "session.tool.called",
+  "session.tool.progress",
+  "session.tool.success",
+  "session.step.ended",
 ])
-const STRONG_WAITING_EVENTS = new Set(["permission.asked", "permission.updated"])
+const STRONG_WORKING_EVENTS = new Set([
+  // V2 authoritative turn-start boundaries.
+  "session.execution.started",
+  "session.inbox.enqueued",
+  // 1.x turn-start spellings (defensive; not observed on 2.x).
+  "message.created",
+])
+const STRONG_WAITING_EVENTS = new Set([
+  "permission.asked",
+  "permission.updated",
+  // 2.x permission gate opened.
+  "permission.created",
+])
+// A permission gate RESOLVED — turn continues; back to working.
+const STRONG_WORKING_PERMISSION_EVENTS = new Set([
+  "permission.replied",
+  "permission.rejected",
+])
 const IDLE_STICKY_MS = 2000
-
-// `session.status` (emitted by 1.16.2, previously ignored) counts as
-// idle-class when its properties indicate idle. The payload shape is not
-// pinned across versions — parse defensively for the spellings we can
-// anticipate; anything unrecognised stays ignored.
-function isIdleStatus(props) {
-  const s = props && props.status
-  if (!s) return false
-  if (typeof s === "string") return s === "idle"
-  if (typeof s === "object") return s.type === "idle" || s.status === "idle"
-  return false
-}
-
-// Symmetric with isIdleStatus: `session.status` flipping to busy is a STRONG
-// working signal (an authoritative turn-start boundary). 1.16.2 emits status
-// pairs (round-3a verdict); defensive parse — dead-but-harmless on versions
-// that omit the busy half.
-function isBusyStatus(props) {
-  const s = props && props.status
-  if (!s) return false
-  if (typeof s === "string") return s === "busy"
-  if (typeof s === "object") return s.type === "busy" || s.status === "busy"
-  return false
-}
+// SessionID → directory memory cap (FIFO); fresh sessions arrive far more
+// often than this in a day, so the cap only bounds memory.
+const SESSION_MAP_CAP = 512
 
 // Same slug rule as Claude's hook.js so a cwd maps to one stable filename.
 // KNOWN COLLISION (M-P3.4, deferred): mapping both '.' and '/' to '-' conflates
@@ -98,111 +135,192 @@ function slugFor(cwd) {
   return cwd.replace(/[\/\.]/g, "-").replace(/^-+/, "")
 }
 
-export const ProjectManStatus = async ({ directory, worktree, project }) => {
-  // The cwd this opencode instance runs in. `directory` FIRST: ProjectMan
-  // always spawns the agent at the project root, so `directory` IS the project
-  // path StatusWatcher maps dots by. `worktree` is NOT preferred — the P2 VM
-  // gate found opencode reports worktree="/" for NON-GIT project dirs (on both
-  // 1.16.2 and 1.17.0), and worktree-first turned cwd into "/" → an empty slug
-  // → a ".json" status file no project could ever map to (dots frozen).
-  const cwd = directory || ((worktree && worktree !== "/") ? worktree : process.cwd())
-  const slugPath = path.join(STATUS_DIR, slugFor(cwd) + ".json")
-  // A stable per-session id if opencode hands us one (project.id is per-cwd);
-  // events also carry sessionID where available (preferred when present).
-  const projectSession = (project && project.id) || ""
-  // When the last idle-class event landed (epoch ms; 0 = never). Weak
-  // working-class events within IDLE_STICKY_MS of this are bookkeeping tail,
-  // not a new turn — see the sticky-done comment above the event classes.
-  let lastIdleAt = 0
+export default {
+  id: "projectman-status",
+  setup(ctx) {
+    // The cwd this opencode location runs in. `ctx.location.directory` FIRST:
+    // ProjectMan always spawns the agent at the project root, so it IS the
+    // project path StatusWatcher maps dots by. A "/" degenerates to an empty
+    // slug → a ".json" status file no project could ever map to; fall back to
+    // process.cwd() as a last resort (same hard guard in write()/remove()).
+    const loc = ctx.location || {}
+    const cwd = loc.directory && loc.directory !== "/" ? loc.directory : process.cwd()
+    const ownSlug = slugFor(cwd)
+    const slugPath = path.join(STATUS_DIR, ownSlug + ".json")
+    // A stable per-session id if opencode hands us one (project.id is per-cwd);
+    // events also carry sessionID where available (preferred when present).
+    const projectSession = (loc.project && loc.project.id) || ""
+    // When the last idle-class event landed (epoch ms; 0 = never). Activity
+    // events within IDLE_STICKY_MS of this are bookkeeping tail, not a new
+    // turn — see the sticky-done comment above the event classes.
+    let lastIdleAt = 0
+    // sessionID → directory, learned from any event carrying both. The typed
+    // hooks (tool/permission) carry only a sessionID and resolve through
+    // this map. Per-instance state — every instance builds its own from the
+    // same shared bus, so no cross-runtime sharing is needed.
+    const sessionDir = new Map()
+    // One-shot drift log: the first unrecognised session/message/permission
+    // event of each type goes to the server log, so the next opencode rename
+    // surfaces here instead of silently dropping dots.
+    const loggedUnknown = new Set()
 
-  function write(state, event, session) {
-    // Hard guard (same gate finding): an empty slug means cwd degenerated to
-    // "/" or "" — a bare ".json" would be unmappable garbage. Never write it.
-    if (!slugFor(cwd)) return
-    try {
-      fs.mkdirSync(STATUS_DIR, { recursive: true })
-      fs.writeFileSync(
-        slugPath,
-        JSON.stringify({
-          state,
-          event,
-          cwd,
-          ts: Math.floor(Date.now() / 1000),
-          session: session || projectSession,
-        })
-      )
-    } catch (_) {
-      // Never throw into opencode's event loop.
+    function write(state, event, session) {
+      // Hard guard: an empty slug means cwd degenerated to "/" or "" — a bare
+      // ".json" would be unmappable garbage. Never write it.
+      if (!ownSlug) return
+      try {
+        fs.mkdirSync(STATUS_DIR, { recursive: true })
+        fs.writeFileSync(
+          slugPath,
+          JSON.stringify({
+            state,
+            event,
+            cwd,
+            ts: Math.floor(Date.now() / 1000),
+            session: session || projectSession,
+          })
+        )
+      } catch (_) {
+        // Never throw into opencode's event loop.
+      }
     }
-  }
 
-  function remove() {
-    if (!slugFor(cwd)) return // same empty-slug guard as write()
-    try {
-      fs.unlinkSync(slugPath)
-    } catch (e) {
-      if (e && e.code !== "ENOENT") {
-        /* swallow — best-effort cleanup */
+    function remove() {
+      if (!ownSlug) return // same empty-slug guard as write()
+      try {
+        fs.unlinkSync(slugPath)
+      } catch (e) {
+        if (e && e.code !== "ENOENT") {
+          /* swallow — best-effort cleanup */
+        }
       }
     }
-  }
 
-  return {
-    // The lifecycle bus: the primary signal source.
-    event: async ({ event }) => {
-      if (!event || !event.type) return
-      const type = event.type
-      if (type === "session.deleted") {
-        remove()
-        return
-      }
-      const props = event.properties || {}
-      const session = props.sessionID || (props.info && props.info.id) || ""
+    // Which directory an event (or hook input) belongs to, or null when it
+    // cannot be proven. NEVER guess: an unattributable event is skipped, not
+    // stamped onto this instance's dot.
+    function directoryOf(sessionID, event) {
+      const dir =
+        (event && event.location && event.location.directory) || ""
+      if (dir) return dir
+      if (sessionID && sessionDir.has(sessionID)) return sessionDir.get(sessionID)
+      return null
+    }
 
-      // Idle-class → done, and stamp the sticky window.
-      if (IDLE_EVENTS.has(type) || (type === "session.status" && isIdleStatus(props))) {
-        lastIdleAt = Date.now()
-        write("done", type, session)
-        return
+    function learn(sessionID, dir) {
+      if (!sessionID || !dir) return
+      if (sessionDir.get(sessionID) === dir) return
+      if (sessionDir.size >= SESSION_MAP_CAP) {
+        // Map preserves insertion order: drop the oldest entry.
+        sessionDir.delete(sessionDir.keys().next().value)
       }
-      // Strong working — `session.status` flips to busy (authoritative
-      // turn-start). Bypasses the sticky window + clears the stamp.
-      if (type === "session.status" && isBusyStatus(props)) {
-        lastIdleAt = 0
-        write("working", type, session)
-        return
-      }
-      // Strong waiting (permission gate via the bus) → bypass + clear stamp.
-      if (STRONG_WAITING_EVENTS.has(type)) {
-        lastIdleAt = 0
-        write("waiting", type, session)
-        return
-      }
-      // Weak working-class (message-class only) → layer-2 time window: ignored
-      // inside the post-idle bookkeeping tail (`message.updated` +20ms after
-      // `session.idle` in the round-2 trace), otherwise a genuine turn signal.
-      // `session.updated` is NOT here — it is layer-1 class-demoted above and
-      // never reaches this branch (async title-gen +78s; round-3a trace).
-      if (WEAK_WORKING_EVENTS.has(type)) {
-        if (Date.now() - lastIdleAt < IDLE_STICKY_MS) return
-        write("working", type, session)
-        return
-      }
-      // Anything else (incl. bare `session.updated`): unrecognised — ignored,
-      // no write, no file touch.
-    },
-    // STRONG working signal — a tool starting means a turn is genuinely in
-    // flight (often before message.updated lands). Typed hook,
-    // version-stable; bypasses done-stickiness and clears the stamp.
-    "tool.execute.before": async (input) => {
+      sessionDir.set(sessionID, dir)
+    }
+
+    // STRONG working — a tool starting means a turn is genuinely in flight
+    // (often before any streaming chunk lands). Bypasses done-stickiness and
+    // clears the stamp. Typed hooks carry no location: attribute via the
+    // session map, and skip when unknown (never stamp a foreign dot).
+    ctx.tool.hook("execute.before", (event) => {
+      const session = (event && event.sessionID) || ""
+      const dir = directoryOf(session, null)
+      if (!dir || slugFor(dir) !== ownSlug) return
       lastIdleAt = 0
-      write("working", "tool.execute.before", (input && input.sessionID) || "")
-    },
-    // STRONG waiting — some builds surface the permission gate only via the
-    // typed hook. Bypasses stickiness and clears the stamp.
-    "permission.ask": async (input) => {
+      write("working", "tool.execute.before", session)
+    })
+
+    // STRONG waiting — the permission gate. The V2 `evaluate` hook runs for
+    // BOTH allow and ask decisions (and not for explicit denies), so only an
+    // `ask` verdict is a waiting signal; an allow is ordinary turn traffic.
+    ctx.permission.hook("evaluate", (event) => {
+      if (!event || event.effect !== "ask") return
+      const session = event.sessionID || ""
+      const dir = directoryOf(session, null)
+      if (!dir || slugFor(dir) !== ownSlug) return
       lastIdleAt = 0
-      write("waiting", "permission.ask", (input && input.sessionID) || "")
-    },
-  }
+      write("waiting", "permission.evaluate.ask", session)
+    })
+
+    // The lifecycle bus: the primary signal source. Abort the subscription
+    // when the plugin unloads (cleanup returned below).
+    const controller = new AbortController()
+    void (async () => {
+      for await (const raw of ctx.event.subscribe({ signal: controller.signal })) {
+        handleEvent(raw)
+      }
+    })()
+
+    function handleEvent(raw) {
+      try {
+        // The stream decodes to objects; tolerate a raw JSON string payload.
+        const event = typeof raw === "string" ? JSON.parse(raw) : raw
+        if (!event || !event.type) return
+        const type = event.type
+        // Payload location varies (V2: event.data; legacy: event.properties).
+        const props = event.data || event.properties || {}
+        const session =
+          props.sessionID ||
+          (props.info && props.info.id) ||
+          event.sessionID ||
+          ""
+        // Attribution FIRST (and learn), before any skip decision.
+        const dir = directoryOf(session, event)
+        learn(session, dir)
+        if (!dir || slugFor(dir) !== ownSlug) return // foreign/unattributable
+
+        if (type === "session.deleted") {
+          remove()
+          return
+        }
+
+        // Idle-class → done, and stamp the sticky window.
+        if (IDLE_EVENTS.has(type)) {
+          lastIdleAt = Date.now()
+          write("done", type, session)
+          return
+        }
+        // Strong working — turn start boundaries. Bypass the sticky window +
+        // clear the stamp.
+        if (STRONG_WORKING_EVENTS.has(type)) {
+          lastIdleAt = 0
+          write("working", type, session)
+          return
+        }
+        // A permission gate resolved → turn continues; strong working.
+        if (STRONG_WORKING_PERMISSION_EVENTS.has(type)) {
+          lastIdleAt = 0
+          write("working", type, session)
+          return
+        }
+        // Strong waiting (permission gate via the bus) → bypass + clear stamp.
+        if (STRONG_WAITING_EVENTS.has(type)) {
+          lastIdleAt = 0
+          write("waiting", type, session)
+          return
+        }
+        // Weak working-class → layer-2 time window: ignored inside the
+        // post-idle bookkeeping tail, otherwise a genuine turn signal.
+        // Metadata events (session.updated/rennamed/usage) are NOT here —
+        // they are layer-1 class-demoted and never reach this branch.
+        if (WEAK_WORKING_EVENTS.has(type)) {
+          if (Date.now() - lastIdleAt < IDLE_STICKY_MS) return
+          write("working", type, session)
+          return
+        }
+        // Anything else: unrecognised — ignored, no write, no file touch.
+        // Log the type once so genuine drift is visible in the server log.
+        if (
+          /^(session|message|permission)\./.test(type) &&
+          !loggedUnknown.has(type)
+        ) {
+          loggedUnknown.add(type)
+          console.log(`[projectman-status] unmapped event type: ${type}`)
+        }
+      } catch (_) {
+        // Never throw into opencode's event loop.
+      }
+    }
+
+    return () => controller.abort()
+  },
 }

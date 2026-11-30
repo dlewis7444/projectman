@@ -1,8 +1,7 @@
 # Projects Admin Agent
 
 > **Note:** This is `AGENTS.md` — the single source of truth for project rules in
-> this directory. All harnesses read it (Claude Code via the pointer in
-> `~/.claude/CLAUDE.md`). Edit this file directly.
+> this directory. Edit this file directly.
 
 
 You are the Projects Admin Agent (PAA), a specialized coding-agent session

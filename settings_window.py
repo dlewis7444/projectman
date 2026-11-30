@@ -1,4 +1,5 @@
 import os
+import shlex
 import threading
 from urllib.parse import urlparse
 
@@ -9,7 +10,8 @@ from gi.repository import Gtk, Adw, GLib
 
 from settings import TIERS
 from models import (build_tier_options,
-                    list_provider_models, normalize_model_id,
+                    list_provider_models, probe_provider_models,
+                    normalize_model_id,
                     is_1m_model_id, with_1m_suffix, without_1m_suffix)
 
 
@@ -112,7 +114,11 @@ class ProviderEditorWindow(Adw.Dialog):
         scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         scrolled.set_child(clamp)
         toolbar_view.set_content(scrolled)
-        self.set_child(toolbar_view)
+        # Adw.Dialog has no add_toast. The overlay is the notice surface for
+        # the URL checkmark (the editor covers the main window).
+        self._toasts = Adw.ToastOverlay()
+        self._toasts.set_child(toolbar_view)
+        self.set_child(self._toasts)
 
         # -- Identity: Name / Base URL / API Key / Max context tokens --
         ident = Adw.PreferencesGroup(title='Provider')
@@ -130,7 +136,7 @@ class ProviderEditorWindow(Adw.Dialog):
         self._url_row.set_show_apply_button(True)
         self._url_row.set_input_hints(Gtk.InputHints.NO_SPELLCHECK)
         self._url_row.set_tooltip_text('e.g. http://localhost:11434')
-        self._url_row.connect('apply', lambda _r: self._commit_url())
+        self._url_row.connect('apply', self._on_url_apply)
         self._wire_focus_commit(self._url_row, self._commit_url)
         ident.add(self._url_row)
 
@@ -185,6 +191,41 @@ class ProviderEditorWindow(Adw.Dialog):
         ident.add(self._search_url_row)
         outer.append(ident)
 
+        # Per harness. Absent compat follows a gateway preset. The first
+        # edit writes compat onto the provider, and an all-off map stays
+        # off even when the preset would have turned a harness on.
+        from provider_apis import HARNESS_COMPAT_IDS, harness_compat
+        compat_group = Adw.PreferencesGroup(
+            title='Harness requests',
+            description='Each harness can strip extra chat fields, send a '
+                        'session header, both, or neither. A header name '
+                        'left blank sends no header.',
+        )
+        self._compat_rows = {}
+        self._compat_ready = False
+        for hid, label in HARNESS_COMPAT_IDS:
+            block = harness_compat(self._prov, hid)
+            strip = Adw.SwitchRow(
+                title=f'{label}: strip extra chat fields',
+                subtitle='model_id, reasoning_content, reasoning',
+            )
+            strip.set_active(bool(block['strip_message_fields']))
+            strip.connect('notify::active', self._on_compat_changed)
+            header = Adw.EntryRow(title=f'{label}: session header')
+            header.set_text(block['session_header'])
+            header.set_show_apply_button(True)
+            header.set_input_hints(Gtk.InputHints.NO_SPELLCHECK)
+            header.set_tooltip_text(
+                'HTTP header name for this harness, or blank for none. '
+                'The value is a session id ProjectMan sets at spawn.')
+            header.connect('apply', lambda _r: self._commit_compat())
+            self._wire_focus_commit(header, self._commit_compat)
+            compat_group.add(strip)
+            compat_group.add(header)
+            self._compat_rows[hid] = (strip, header)
+        self._compat_ready = True
+        outer.append(compat_group)
+
         # -- Models (ABOVE tier assignments — the maintainer wants the models list first,
         #    since picking models precedes assigning them to tiers) --
         self._models_group = Adw.PreferencesGroup(
@@ -205,6 +246,8 @@ class ProviderEditorWindow(Adw.Dialog):
         self._picker_group.add(self._picker_expander)
         self._picker_rows = {}
         self._picker_loading_row = None
+        self._picker_note = None
+        self._picker_gen = 0
         outer.append(self._picker_group)
 
         # -- Tier assignments --
@@ -390,7 +433,10 @@ class ProviderEditorWindow(Adw.Dialog):
 
     def _fetch_server_models(self):
         """Populate the picker asynchronously so the UI never blocks on the
-        network probe. Re-fetch every time the picker opens."""
+        network probe. Re-fetch every time the picker opens. A newer open
+        drops the previous result so a slow failure cannot add a second note."""
+        self._picker_gen += 1
+        gen = self._picker_gen
         self._clear_picker_rows()
         loading = Adw.ActionRow(title='Loading models…')
         self._picker_expander.add_row(loading)
@@ -399,8 +445,8 @@ class ProviderEditorWindow(Adw.Dialog):
         prov_snap = dict(self._prov)
 
         def work():
-            offered = list_provider_models(prov_snap)
-            GLib.idle_add(self._populate_picker, offered)
+            offered, error = probe_provider_models(prov_snap)
+            GLib.idle_add(self._populate_picker, offered, error, gen)
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -411,11 +457,20 @@ class ProviderEditorWindow(Adw.Dialog):
         if self._picker_loading_row is not None:
             self._picker_expander.remove(self._picker_loading_row)
             self._picker_loading_row = None
+        if self._picker_note is not None:
+            self._picker_expander.remove(self._picker_note)
+            self._picker_note = None
 
-    def _populate_picker(self, offered):
+    def _populate_picker(self, offered, error=None, gen=None):
         """Build the checkbox list from the server result merged with the user's
-        current model list. Runs on the main thread via GLib.idle_add."""
+        current model list. Runs on the main thread via GLib.idle_add.
+
+        ``gen`` drops a result from an earlier open. The failure note is one
+        row, replaced on the next check, never stacked.
+        """
         if self._closed:
+            return False
+        if gen is not None and gen != self._picker_gen:
             return False
         self._clear_picker_rows()
 
@@ -437,9 +492,10 @@ class ProviderEditorWindow(Adw.Dialog):
                 union[nid] = (raw, True)
 
         if offered is None:
-            info = Adw.ActionRow(title='Provider unreachable')
-            info.set_subtitle('Use Add model below while offline')
+            info = Adw.ActionRow(title='Could not list models')
+            info.set_subtitle(error or 'Use Add model below')
             self._picker_expander.add_row(info)
+            self._picker_note = info
 
         for nid in sorted(union):
             display, manual = union[nid]
@@ -533,6 +589,33 @@ class ProviderEditorWindow(Adw.Dialog):
         self._prov['max_context_tokens'] = value
         self._mark_dirty()
 
+    def _on_compat_changed(self, _row, _param):
+        self._commit_compat()
+
+    def _commit_compat(self):
+        """Write the harness-request controls onto the provider.
+
+        Building the rows must not call this: an untouched editor leaves
+        ``compat`` absent so a preset still applies.
+        """
+        if not getattr(self, '_compat_ready', False) or self._suppress:
+            return
+        from provider_apis import STRICT_CHAT_FIELDS
+        compat = {}
+        for hid, (strip, header) in self._compat_rows.items():
+            block = {}
+            if strip.get_active():
+                block['strip_message_fields'] = list(STRICT_CHAT_FIELDS)
+            name = header.get_text().strip()
+            if name:
+                block['session_header'] = name
+            if block:
+                compat[hid] = block
+        if self._prov.get('compat') == compat:
+            return
+        self._prov['compat'] = compat
+        self._mark_dirty()
+
     def _commit_search_url(self):
         url = self._search_url_row.get_text().strip()
         err = 'Must start with http:// or https:// (or leave blank)'
@@ -571,6 +654,50 @@ class ProviderEditorWindow(Adw.Dialog):
         self._prov['base_url'] = url
         self._clear_url_error()
         self._mark_dirty()
+
+    def _on_url_apply(self, _row):
+        """Checkmark on Base URL: save, then say whether the catalog answered.
+
+        Focus-out still saves quietly. The notice is only for the explicit
+        apply, which is the moment the URL is being offered for a connection
+        check. An unchanged URL is probed again.
+        """
+        self._commit_url()
+        if self._url_row.has_css_class('error'):
+            self._notice(self._url_row.get_tooltip_text() or 'Base URL was not saved')
+            return
+        url = self._url_row.get_text().strip()
+        if not url:
+            self._notice('Base URL cleared')
+            return
+        self._probe_url_notice()
+
+    def _probe_url_notice(self):
+        prov_snap = dict(self._prov)
+
+        def work():
+            ids, error = probe_provider_models(prov_snap)
+            if ids:
+                n = len(ids)
+                text = f"Connected — {n} model" + ('' if n == 1 else 's')
+            else:
+                text = f"Could not list models — {error or 'could not connect'}"
+            GLib.idle_add(self._show_notice, text)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _show_notice(self, text):
+        if self._closed:
+            return False
+        self._notice(text)
+        if text.startswith('Connected') and self._picker_expander.get_expanded():
+            self._fetch_server_models()
+        return False
+
+    def _notice(self, text):
+        toast = Adw.Toast.new(text)
+        toast.set_timeout(4)
+        self._toasts.add_toast(toast)
 
     def _show_url_error(self, message):
         self._url_row.add_css_class('error')
@@ -903,20 +1030,34 @@ class SettingsWindow(Adw.PreferencesDialog):
         page.add(notif_group)
 
         self._ntfy_row = Adw.SwitchRow(
-            title='Enable ntfy.sh notifications',
-            subtitle='Push a phone/desktop alert when a coding session finishes '
-                     '(via ntfy.sh, a free push service). You may need to open '
-                     'or authorize the topic in the ntfy app.',
+            title='Enable ntfy notifications',
+            subtitle='Push a phone or desktop alert when a coding session '
+                     'finishes. Set the server and topic below, then subscribe '
+                     'to that topic in the ntfy app.',
         )
         self._ntfy_row.set_tooltip_text(
-            'ntfy.sh is an independent push-notification service (not part of '
+            'ntfy is an independent push-notification service (not part of '
             'ProjectMan). When a harness session finishes and this is on, '
-            'ProjectMan posts to your topic so your phone or desktop can alert '
-            'you. Requires a topic name below and usually the free ntfy app '
-            'or an ntfy account for private topics.')
+            'ProjectMan posts to your server and topic so your phone or '
+            'desktop can alert you. The default server is https://ntfy.sh. '
+            'A self-hosted server uses the same kind of URL.')
         self._ntfy_row.set_active(self._settings.ntfy_enabled)
         self._ntfy_row.connect('notify::active', self._on_ntfy_toggled)
         notif_group.add(self._ntfy_row)
+
+        from settings import DEFAULT_NTFY_SERVER
+        self._ntfy_server_row = Adw.EntryRow(title='Server')
+        self._ntfy_server_row.set_text(
+            self._settings.ntfy_server or DEFAULT_NTFY_SERVER)
+        self._ntfy_server_row.set_show_apply_button(self._settings.ntfy_enabled)
+        self._ntfy_server_row.set_sensitive(self._settings.ntfy_enabled)
+        self._ntfy_server_row.set_tooltip_text(
+            'Base URL of the ntfy server, such as https://ntfy.sh. '
+            'Do not put the topic in this field. Press the Apply checkmark '
+            'after editing — this field does not auto-save. Ignored while '
+            'notifications are off.')
+        self._ntfy_server_row.connect('apply', self._on_ntfy_server_apply)
+        notif_group.add(self._ntfy_server_row)
 
         self._ntfy_topic_row = Adw.EntryRow(title='Topic')
         self._ntfy_topic_row.set_text(self._settings.ntfy_topic)
@@ -924,9 +1065,9 @@ class SettingsWindow(Adw.PreferencesDialog):
         self._ntfy_topic_row.set_show_apply_button(self._settings.ntfy_enabled)
         self._ntfy_topic_row.set_sensitive(self._settings.ntfy_enabled)
         self._ntfy_topic_row.set_tooltip_text(
-            'Channel name for ntfy.sh (notifications go to '
-            'https://ntfy.sh/<topic>). Press the Apply checkmark after editing — '
-            'this field does not auto-save. Ignored while notifications are off.')
+            'Topic name on the server above. Press the Apply checkmark after '
+            'editing — this field does not auto-save. Ignored while '
+            'notifications are off.')
         self._ntfy_topic_row.connect('apply', self._on_ntfy_topic_apply)
         notif_group.add(self._ntfy_topic_row)
 
@@ -1780,10 +1921,22 @@ class SettingsWindow(Adw.PreferencesDialog):
     def _on_ntfy_toggled(self, row, _param):
         enabled = row.get_active()
         self._settings.ntfy_enabled = enabled
-        self._ntfy_topic_row.set_sensitive(enabled)
-        # Hide Apply when parent is off — EntryRow can leave the apply button
-        # sensitive after set_sensitive(False) on the row alone (release gate).
-        self._ntfy_topic_row.set_show_apply_button(enabled)
+        for entry in (self._ntfy_server_row, self._ntfy_topic_row):
+            entry.set_sensitive(enabled)
+            # Hide Apply when parent is off — EntryRow can leave the apply
+            # button sensitive after set_sensitive(False) on the row alone.
+            entry.set_show_apply_button(enabled)
+        self._save_and_notify()
+
+    def _on_ntfy_server_apply(self, row):
+        if not self._settings.ntfy_enabled:
+            return
+        from settings import DEFAULT_NTFY_SERVER
+        text = row.get_text().strip().rstrip('/')
+        if not text:
+            text = DEFAULT_NTFY_SERVER
+        self._settings.ntfy_server = text
+        row.set_text(text)
         self._save_and_notify()
 
     def _on_ntfy_topic_apply(self, row):
@@ -2150,6 +2303,34 @@ class SettingsWindow(Adw.PreferencesDialog):
                 'apply', lambda r, aid=harness_id: self._on_harness_binary_apply(aid, r))
             group.add(binary_row)
             self._harness_binary_rows[harness_id] = binary_row
+
+            remote_row = Adw.EntryRow(title='Remote spawn')
+            default_prefix = shlex.join(
+                getattr(adapter, 'remote_spawn_prefix', ()) or ())
+            if isinstance(cfg, dict) and 'remote_spawn' in cfg:
+                shown = cfg.get('remote_spawn')
+                if isinstance(shown, (list, tuple)):
+                    shown = shlex.join(str(tok) for tok in shown)
+                remote_row.set_text(shown if isinstance(shown, str) else '')
+            else:
+                remote_row.set_text(default_prefix)
+            remote_row.set_show_apply_button(True)
+            remote_row.set_input_hints(Gtk.InputHints.NO_SPELLCHECK)
+            if default_prefix:
+                remote_row.set_tooltip_text(
+                    'Local command placed in front of ssh when this harness '
+                    f'starts on a remote host. Built-in is `{default_prefix}`. '
+                    'Apply saves a replacement. Clear and Apply to run ssh '
+                    'with no prefix. Apply the built-in text to follow the '
+                    'harness default again.')
+            else:
+                remote_row.set_tooltip_text(
+                    'Local command placed in front of ssh when this harness '
+                    'starts on a remote host. Empty means ssh alone. '
+                    'Apply saves it.')
+            remote_row.connect(
+                'apply', lambda r, aid=harness_id: self._on_harness_remote_spawn_apply(aid, r))
+            group.add(remote_row)
             self._add_active_provider_row(group, harness_id)
 
             # Doctor-lite: <binary> --version.
@@ -2322,6 +2503,30 @@ class SettingsWindow(Adw.PreferencesDialog):
             # the row would leave a stale legacy value that resolved_claude_binary
             # falls back to — the clear would silently not take effect.
             self._settings.claude_binary = value
+        self._save_and_notify()
+
+    def _on_harness_remote_spawn_apply(self, harness_id, row):
+        """Save harnesses[id].remote_spawn. The built-in text drops the key
+        so a later adapter default still applies. Any other text, including
+        empty, is stored and wins over the built-in."""
+        import harnesses
+        harnesses_cfg = dict(self._settings.harnesses) if isinstance(
+            self._settings.harnesses, dict) else {}
+        entry = dict(harnesses_cfg.get(harness_id) or {}) if isinstance(
+            harnesses_cfg.get(harness_id), dict) else {}
+        text = row.get_text().strip()
+        adapter = harnesses.ADAPTERS.get(harness_id)
+        default = shlex.join(
+            getattr(adapter, 'remote_spawn_prefix', ()) or ()) if adapter else ''
+        if text == default:
+            entry.pop('remote_spawn', None)
+        else:
+            entry['remote_spawn'] = text
+        if entry:
+            harnesses_cfg[harness_id] = entry
+        else:
+            harnesses_cfg.pop(harness_id, None)
+        self._settings.harnesses = harnesses_cfg
         self._save_and_notify()
 
     def _on_harness_doctor(self, harness_id, row):

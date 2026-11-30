@@ -180,6 +180,10 @@ class Sidebar(Gtk.Box):
         self._forests[LOCALHOST_ID] = _lg.forest
         self._localhost_groups_status = _lg.status  # ok|missing|invalid|error
         self._localhost_groups_error = _lg.error
+        # Remembered across refresh(). The menu item is not in the static menu;
+        # new rows must be told, or a rebuild drops "Ntfy on Done".
+        self._ntfy_enabled = False
+        self._ntfy_armed = set()
 
         # CAPTURE Escape so sidebar-level cancels work even when another
         # sidebar control has focus — not only when the create row is focused.
@@ -529,7 +533,7 @@ class Sidebar(Gtk.Box):
         row.connect('project-zellij',
                     lambda r, p=proj.path: self.emit('project-zellij', p))
         row.connect('project-ntfy-toggle',
-                    lambda r, p=proj.path: self.emit('project-ntfy-toggle', p))
+                    lambda r, p=proj.path: self._on_project_ntfy_toggle(r, p))
         row.connect('project-ai-scan',
                     lambda r, p=proj.path: self.emit('project-ai-scan', p))
         row.connect('project-rename',
@@ -544,6 +548,11 @@ class Sidebar(Gtk.Box):
             lambda r, gid, p=proj.path, h=host_id: self.emit(
                 'project-move-to-group', h, p, gid),
         )
+        if proj.path in self._ntfy_armed:
+            row._ntfy_action.set_state(GLib.Variant('b', True))
+        # Menu model only. set_group_move_options / set_model_options rebuild
+        # the popover from that model, so skip a third rebuild here.
+        row.update_ntfy_visibility(self._ntfy_enabled, rebuild=False)
         row.set_group_move_options(self._group_move_options(host_id))
         row.set_model_options(
             self._model_options,
@@ -1088,8 +1097,23 @@ class Sidebar(Gtk.Box):
         GLib.timeout_add(duration_ms, _clear)
 
     def set_ntfy_enabled(self, enabled):
+        self._ntfy_enabled = bool(enabled)
         for row in self._rows.values():
-            row.update_ntfy_visibility(enabled)
+            row.update_ntfy_visibility(self._ntfy_enabled)
+
+    def migrate_ntfy_armed(self, old_path, new_path):
+        """Keep a checked Ntfy-on-Done box when a project path changes."""
+        if old_path not in self._ntfy_armed:
+            return
+        self._ntfy_armed.discard(old_path)
+        self._ntfy_armed.add(new_path)
+
+    def _on_project_ntfy_toggle(self, row, path):
+        if row._ntfy_action.get_state().get_boolean():
+            self._ntfy_armed.add(path)
+        else:
+            self._ntfy_armed.discard(path)
+        self.emit('project-ntfy-toggle', path)
 
     def set_settings(self, settings):
         """Push updated settings so rows re-resolve their effective harness.
@@ -2476,7 +2500,7 @@ class ProjectRow(Gtk.ListBoxRow):
         action.set_state(GLib.Variant('b', new_state))
         self.emit('project-ntfy-toggle')
 
-    def update_ntfy_visibility(self, enabled):
+    def update_ntfy_visibility(self, enabled, rebuild=True):
         ntfy_label = 'Ntfy on Done'
         present = False
         for i in range(self._menu.get_n_items()):
@@ -2484,15 +2508,18 @@ class ProjectRow(Gtk.ListBoxRow):
             if v and v.get_string() == ntfy_label:
                 present = True
                 break
+        changed = False
         if enabled and not present:
             self._menu.insert(2, ntfy_label, 'row.ntfy-done')
-            self._rebuild_popover()
+            changed = True
         elif not enabled and present:
             for i in range(self._menu.get_n_items()):
                 v = self._menu.get_item_attribute_value(i, 'label', GLib.VariantType('s'))
                 if v and v.get_string() == ntfy_label:
                     self._menu.remove(i)
                     break
+            changed = True
+        if changed and rebuild:
             self._rebuild_popover()
 
     # Popover rebuild-storm guard: more than this many rebuilds within the

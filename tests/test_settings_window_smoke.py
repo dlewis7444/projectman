@@ -401,8 +401,8 @@ def test_editor_select_models_picker_merges_server_and_manual(monkeypatch):
     # Patch the import binding in settings_window, not the models module, because
     # ProviderEditorWindow uses the locally-imported name.
     monkeypatch.setattr(
-        sw_mod, 'list_provider_models',
-        lambda _provider: {'server-glm', 'server-kimi'})
+        sw_mod, 'probe_provider_models',
+        lambda _provider: ({'server-glm', 'server-kimi'}, None))
     # Make the daemon-thread + GLib.idle_add path run synchronously in this
     # headless test (no main loop).
     monkeypatch.setattr(
@@ -456,7 +456,9 @@ def test_editor_select_models_picker_offline_falls_back_to_add_row(monkeypatch):
     import settings_window as sw_mod
     from models import normalize_model_id
 
-    monkeypatch.setattr(sw_mod, 'list_provider_models', lambda _provider: None)
+    monkeypatch.setattr(
+        sw_mod, 'probe_provider_models',
+        lambda _provider: (None, 'could not connect'))
     monkeypatch.setattr(
         threading, 'Thread',
         lambda target, daemon=False, *a, **k:
@@ -482,6 +484,22 @@ def test_editor_select_models_picker_offline_falls_back_to_add_row(monkeypatch):
     editor._add_model_row.set_text('offline-model')
     editor._add_model_row.emit('apply')
     assert s.providers['ollama']['models'] == ['manual-model', 'offline-model']
+
+    # The failure is one row. Opening the picker again replaces it.
+    first = editor._picker_note
+    assert first is not None
+    assert first.get_title() == 'Could not list models'
+    assert first.get_subtitle() == 'could not connect'
+    editor._picker_expander.set_expanded(False)
+    editor._picker_expander.set_expanded(True)
+    second = editor._picker_note
+    assert second is not None
+    assert second is not first
+    assert first.get_parent() is None
+
+    # A late result from the first open must not add another note.
+    editor._populate_picker(None, 'could not connect', gen=1)
+    assert editor._picker_note is second
 
 
 # --- #6: close commits pending edits (the close-attempt safety net) ---------
@@ -586,18 +604,65 @@ def test_editor_bad_url_rejected_on_focus_out():
 
 
 def test_editor_good_url_committed_on_apply():
-    """A valid http/https URL with a host commits and clears any prior error."""
+    """A valid http/https URL with a host commits and clears any prior error.
+
+    The checkmark also probes. This test only checks the save, so the probe
+    is stubbed and must not open a socket.
+    """
     s = Settings(providers={'ollama': {'name': '', 'base_url': '',
                                        'api_key': '', 'models': []}},
                  provider_defaults={'claude': 'ollama'})
     _make_sw(s)
     editor = _make_editor(s, 'ollama')
+    editor._probe_url_notice = lambda: None
 
     editor._url_row.set_text('http://localhost:11434')
     editor._url_row.emit('apply')
     assert s.providers['ollama']['base_url'] == 'http://localhost:11434'
     assert editor._url_row.has_css_class('error') is False
     assert editor._url_row.get_tooltip_text() == 'e.g. http://localhost:11434'
+
+
+def test_editor_url_checkmark_notifies_success_or_failure(monkeypatch):
+    """The Base URL checkmark reports the catalog probe. Focus-out does not."""
+    import threading
+    from gi.repository import GLib
+
+    results = {'value': ({'glm-5.4', 'glm-5.3'}, None)}
+    monkeypatch.setattr(sw_mod, 'probe_provider_models', lambda _p: results['value'])
+    monkeypatch.setattr(
+        threading, 'Thread',
+        lambda target, daemon=False, *a, **k:
+            type('_FakeThread', (), {'start': lambda _self: target(*a, **k)})())
+    monkeypatch.setattr(GLib, 'idle_add', lambda func, *args: func(*args) or 0)
+
+    s = Settings(providers={'zai': {'name': 'z.ai', 'base_url': '',
+                                    'api_key': 'k', 'models': []}},
+                 provider_defaults={'claude': 'zai'})
+    _make_sw(s)
+    editor = _make_editor(s, 'zai')
+    notices = []
+    editor._toasts.add_toast = lambda toast: notices.append(toast.get_title())
+
+    url = 'https://api.z.ai/api/coding/paas/v4'
+    editor._url_row.set_text(url)
+    editor._url_row._focus_ctrl.emit('leave')
+    assert notices == []
+    assert s.providers['zai']['base_url'] == url
+
+    editor._url_row.emit('apply')
+    assert notices == ['Connected — 2 models']
+
+    # Same URL again: still probed, and a failure is its own notice.
+    results['value'] = (None, 'the API key was rejected')
+    editor._url_row.emit('apply')
+    assert notices[-1] == 'Could not list models — the API key was rejected'
+    assert s.providers['zai']['base_url'] == url
+
+    editor._url_row.set_text('not a url')
+    editor._url_row.emit('apply')
+    assert 'http:// or https://' in notices[-1]
+    assert s.providers['zai']['base_url'] == url
 
 
 def test_editor_empty_url_clears_base_url():
@@ -819,6 +884,42 @@ def test_add_provider_with_name_kept_on_close(monkeypatch, tmp_path):
     assert reloaded.providers[pid]['name'] == 'My Provider'
 
 
+def test_harness_request_controls_follow_preset_until_edited():
+    """OpenCode Go shows Grok's compat on, and opening the editor does not
+    freeze that into the record. Turning the switch off writes compat and
+    stays off. A plain provider starts off."""
+    go = {
+        'name': 'OpenCode Go',
+        'base_url': 'https://opencode.ai/inference/go/',
+        'api_key': '',
+        'models': [],
+    }
+    plain = {
+        'name': 'Example',
+        'base_url': 'https://example.test/v1',
+        'api_key': '',
+        'models': ['m'],
+    }
+    s = Settings(providers={'go': go, 'ex': plain})
+    editor = _make_editor(s, 'go')
+    assert 'compat' not in s.providers['go']
+    grok_strip, grok_header = editor._compat_rows['grok']
+    claude_strip, claude_header = editor._compat_rows['claude']
+    assert grok_strip.get_active() is True
+    assert grok_header.get_text() == 'x-opencode-session'
+    assert claude_strip.get_active() is False
+    assert claude_header.get_text() == ''
+    grok_strip.set_active(False)
+    saved = s.providers['go']['compat']
+    assert 'strip_message_fields' not in saved['grok']
+    assert saved['grok']['session_header'] == 'x-opencode-session'
+    assert 'claude' not in saved
+
+    other = _make_editor(s, 'ex')
+    assert other._compat_rows['grok'][0].get_active() is False
+    assert 'compat' not in s.providers['ex']
+
+
 def test_add_provider_does_not_save_before_editor_close(monkeypatch, tmp_path):
     """_on_add_provider must not write settings.json until the editor
     commits something meaningful (or discards on blank close)."""
@@ -873,6 +974,45 @@ def test_models_page_has_no_global_default_combo():
     assert 'Managed by the harness' not in titles
     # The provider catalog itself stays.
     assert any(t == 'Ollama' for t in titles)
+
+
+def test_harness_page_remote_spawn_rows_show_builtin_or_override():
+    """Each harness has a Remote spawn row. Unset grok shows its built-in
+    ``grok wrap``; a stored value replaces it; other harnesses start empty."""
+    import harnesses
+    s = Settings(harnesses={'opencode': {'remote_spawn': 'oc-bridge'}})
+    sw = _make_sw(s)
+    rows = [r for r in _all_rows(sw) if r.get_title() == 'Remote spawn']
+    order = list(harnesses.ADAPTERS.keys())
+    assert len(rows) == len(order)
+    by_harness = dict(zip(order, rows))
+    assert by_harness['grok'].get_text() == 'grok wrap'
+    assert by_harness['claude'].get_text() == ''
+    assert by_harness['kimi'].get_text() == ''
+    assert by_harness['opencode'].get_text() == 'oc-bridge'
+
+
+def test_harness_remote_spawn_apply_writes_and_clears_to_builtin(tmp_path, monkeypatch):
+    """Apply stores remote_spawn. Applying the built-in text drops the key."""
+    import settings as settings_mod
+    monkeypatch.setattr(settings_mod, 'DEFAULT_SETTINGS_PATH',
+                        str(tmp_path / 'settings.json'))
+    s = Settings()
+    sw = _make_sw(s)
+    import harnesses
+    order = list(harnesses.ADAPTERS.keys())
+    rows = [r for r in _all_rows(sw) if r.get_title() == 'Remote spawn']
+    grok_row = rows[order.index('grok')]
+    grok_row.set_text('custom-wrap')
+    sw._on_harness_remote_spawn_apply('grok', grok_row)
+    assert s.harnesses['grok']['remote_spawn'] == 'custom-wrap'
+    grok_row.set_text('grok wrap')
+    sw._on_harness_remote_spawn_apply('grok', grok_row)
+    grok_cfg = s.harnesses.get('grok') or {}
+    assert 'remote_spawn' not in grok_cfg
+    grok_row.set_text('')
+    sw._on_harness_remote_spawn_apply('grok', grok_row)
+    assert s.harnesses['grok']['remote_spawn'] == ''
 
 
 def test_harness_page_active_provider_rows():

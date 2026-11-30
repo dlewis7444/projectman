@@ -12,6 +12,7 @@ from terminal import TerminalView
 from archive_window import ArchiveWindow
 from shutdown_window import ShutdownWindow
 from model import Project
+from settings import ntfy_publish_url
 from session import (
     save_session, load_session, load_harnesses, filter_active_paths,
     collect_session_state, collect_harnesses_map, plan_restore,
@@ -1686,9 +1687,16 @@ class AppWindow(Adw.ApplicationWindow):
         overrides = dict(self._settings.provider_overrides) \
             if isinstance(self._settings.provider_overrides, dict) else {}
         if value in (NATIVE_GROK, NATIVE_OPENCODE, NATIVE_KIMI):
-            # Harness-native: no Settings provider pin.
-            overrides.pop(ref, None)
+            # Harness-native: PIN explicit native (''), not "no pin". A pop
+            # here only means "follow the harness default" — and when that
+            # default is a custom provider (e.g. grok → OpenCode Go), the
+            # pick fell straight back to it: the menu radio repainted where
+            # it already was and the subtitle kept the (Provider) suffix —
+            # "nothing happens" (2026-10-24). ``effective_provider`` reads a
+            # present-but-empty override as explicit native, which then
+            # defeats the default. Popping the legacy raw-path key stays.
             overrides.pop(path, None)
+            overrides[ref] = ''
         elif harness not in ('claude', 'grok'):
             # Customs stay unselectable for OpenCode/Kimi (model pins later);
             # grok honors the provider axis env-only since 2026-10-05.
@@ -1859,7 +1867,10 @@ class AppWindow(Adw.ApplicationWindow):
         self._check_ntfy()
 
     def _check_ntfy(self):
-        if not self._settings.ntfy_enabled or not self._settings.ntfy_topic:
+        if not self._settings.ntfy_enabled:
+            return
+        if ntfy_publish_url(
+                self._settings.ntfy_server, self._settings.ntfy_topic) is None:
             return
         ntfy_paths = self._sidebar.get_ntfy_active_paths()
         for path in ntfy_paths:
@@ -1873,13 +1884,16 @@ class AppWindow(Adw.ApplicationWindow):
             self._prev_status[path] = new_state
 
     def _send_ntfy(self, project_name):
-        topic = self._settings.ntfy_topic
+        url = ntfy_publish_url(
+            self._settings.ntfy_server, self._settings.ntfy_topic)
+        if not url:
+            return
         # De-Clauded payload (harness-neutral): "<project> finished".
         subprocess.Popen([
             'curl', '-s',
             '-H', f'Title: {project_name}',
             '-d', f'{project_name} finished',
-            f'https://ntfy.sh/{topic}'
+            url,
         ])
 
     def _on_host_section_toggled(self, sidebar, host_id, expanded):
@@ -2327,6 +2341,9 @@ class AppWindow(Adw.ApplicationWindow):
             if isinstance(bag, dict) and old_path in bag:
                 bag[new_path] = bag.pop(old_path)
         self._sidebar.migrate_pending_deactivate(old_path, new_path)
+        migrate_ntfy = getattr(self._sidebar, 'migrate_ntfy_armed', None)
+        if callable(migrate_ntfy):
+            migrate_ntfy(old_path, new_path)
 
         # Remap group membership key (local path or ssh:host:name).
         if host_id == LOCALHOST_ID:

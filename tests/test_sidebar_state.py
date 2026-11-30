@@ -1321,6 +1321,41 @@ def test_spawn_begin_cancels_pending_deactivate():
     assert sb._rows[path]._pending_deactivate is False
 
 
+def test_ntfy_menu_survives_refresh_and_keeps_check():
+    sb = _sidebar_with_projects(['/tmp/pm-alpha'])
+    path = '/tmp/pm-alpha'
+    row = sb._rows[path]
+    assert 'Ntfy on Done' not in _menu_labels(row)
+
+    sb.set_ntfy_enabled(True)
+    assert 'Ntfy on Done' in _menu_labels(row)
+    row._ntfy_action.activate(None)
+    assert path in sb.get_ntfy_active_paths()
+
+    sb.refresh()
+    row = sb._rows[path]
+    assert 'Ntfy on Done' in _menu_labels(row)
+    assert path in sb.get_ntfy_active_paths()
+
+    sb.set_ntfy_enabled(False)
+    sb.refresh()
+    row = sb._rows[path]
+    assert 'Ntfy on Done' not in _menu_labels(row)
+    # The check is remembered while the item is hidden.
+    sb.set_ntfy_enabled(True)
+    assert path in sb.get_ntfy_active_paths()
+    assert 'Ntfy on Done' in _menu_labels(sb._rows[path])
+
+
+def test_migrate_ntfy_armed_rewrites_path():
+    sb = _sidebar_with_projects(['/tmp/pm-alpha'])
+    sb.set_ntfy_enabled(True)
+    sb._rows['/tmp/pm-alpha']._ntfy_action.activate(None)
+    sb.migrate_ntfy_armed('/tmp/pm-alpha', '/tmp/pm-beta')
+    assert '/tmp/pm-alpha' not in sb._ntfy_armed
+    assert '/tmp/pm-beta' in sb._ntfy_armed
+
+
 def test_migrate_pending_deactivate_rewrites_path():
     sb = _sidebar_with_projects(['/tmp/old', '/tmp/new'])
     sb.set_project_state('/tmp/old', 'attached')

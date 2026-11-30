@@ -36,7 +36,7 @@ TOTP_DEFAULT_ENTRY = 'external/telegram/paa-bot-totp'
 SECRET_RETRY_SEC = 60.0
 UNLOCK_SECONDS_MIN = 1
 UNLOCK_SECONDS_MAX_RO = 999999
-UNLOCK_SECONDS_MAX_RW = 86400
+UNLOCK_SECONDS_MAX_RW = 99999
 
 _COMMANDS = frozenset({
     'new', 'stop', 'status', 'help',
@@ -190,7 +190,7 @@ def parse_unlock_args(arg: str):
     Returns ``(code, mode, seconds)`` or ``None`` for anything malformed.
     Mode without seconds takes the mode default (ro 3600, rw 600); seconds
     without a mode are rejected. The mode is lowercase-only and the seconds
-    all-digits between 1 and 86400 inclusive; the code itself is not
+    all-digits between 1 and that mode's max (ro 999999, rw 99999); the code itself is not
     validated here — ``paa_totp.verify`` decides, so a bad code and bad
     grammar fail identically and opaquely.
     """
@@ -214,8 +214,8 @@ def parse_unlock_args(arg: str):
         rest = rest[1:]
     else:
         seconds = 3600 if mode == 'ro' else 600
-    # Mode-dependent ceilings (2026-10-01, the maintainer): ro windows may run long
-    # (~11.6 days) so re-auth is rare; rw stays on a short leash.
+    # Mode-dependent ceilings: ro may run ~11.6 days (2026-10-01).
+    # rw max raised to 99999s on 2026-10-17.
     seconds_max = (UNLOCK_SECONDS_MAX_RO if mode == 'ro'
                    else UNLOCK_SECONDS_MAX_RW)
     if not UNLOCK_SECONDS_MIN <= seconds <= seconds_max:

@@ -5,16 +5,16 @@ gi.require_version('Vte', '3.91')
 
 import os
 import signal
-import subprocess
 import sys
 from gi.repository import Gtk, Adw, Gdk, Gio, GObject, GLib
 
 from model import ProjectStore, HistoryReader, StatusWatcher, ProjectsWatcher
+from paa_snapshot import refresh_paa_snapshot
 from window import AppWindow
 from settings import Settings
 
 
-VERSION = '1.7.1'
+VERSION = '1.7.3'
 
 # Single source of truth for the real DBus application id. A test or harness
 # overrides it via PM_APP_ID so it can never share identity with the user's
@@ -225,15 +225,7 @@ class ProjectManApp(Adw.Application):
             self._paa_monitor.schedule_scan()
 
     def _refresh_paa_snapshot(self):
-        paa_dir = os.path.join(
-            self._settings.resolved_projects_dir, '.project-admin-agent'
-        )
-        script = os.path.join(paa_dir, 'gather-context.sh')
-        if os.path.exists(script):
-            subprocess.Popen(
-                [script], cwd=paa_dir,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
+        refresh_paa_snapshot(self._settings.resolved_projects_dir)
 
     def _zoom_in(self, action, param):
         tv = self._get_active_terminal()

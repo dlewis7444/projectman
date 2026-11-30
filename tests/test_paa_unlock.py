@@ -147,9 +147,10 @@ def _unlock(clock, update_id=1, suffix=''):
     ('123456 rw 999', ('123456', 'rw', 999)),
     ('123456 ro 60', ('123456', 'ro', 60)),
     ('123456 rw 007', ('123456', 'rw', 7)),
-    # range boundaries are accepted (ro max 999999, rw max 86400)
+    # range boundaries are accepted (ro max 999999, rw max 99999)
     ('123456 ro 1', ('123456', 'ro', 1)),
     ('123456 rw 86400', ('123456', 'rw', 86400)),
+    ('123456 rw 99999', ('123456', 'rw', 99999)),
     ('123456 ro 86401', ('123456', 'ro', 86401)),
     ('123456 ro 999999', ('123456', 'ro', 999999)),
     # seconds without a mode are not accepted
@@ -157,7 +158,7 @@ def _unlock(clock, update_id=1, suffix=''):
     # out-of-range seconds: below 1 or above the mode's max
     ('123456 rw 0', None),
     ('123456 ro 0', None),
-    ('123456 rw 86401', None),
+    ('123456 rw 100000', None),
     ('123456 ro 1000000', None),
     ('123456 rw 999999999999', None),
     # unknown mode, wrong case, non-digit seconds, trailing junk
@@ -751,14 +752,14 @@ def test_unlock_out_of_range_seconds_fail_opaque(tmp_path):
     assert svc.handle_update(
         _msg(1, _unlock(clock, suffix=' rw 0')))[0].text == 'unable to unlock'
     assert svc.handle_update(
-        _msg(2, _unlock(clock, suffix=' rw 86401')))[0].text == \
+        _msg(2, _unlock(clock, suffix=' rw 100000')))[0].text == \
         'unable to unlock'
     assert svc.handle_update(
         _msg(3, _unlock(clock, suffix=' ro 1000000')))[0].text == \
         'unable to unlock'
     assert svc.handle_update(_msg(4, 'hello'))[0].text == 'PAA is locked'
     assert stub.calls == []
-    # ro allows long windows: 86401 (> rw max, < ro max) unlocks once the
+    # ro 86401 is inside the ro ceiling and unlocks once the
     # throttle cooldown from the failures above expires.
     clock.t += 301
     assert svc.handle_update(

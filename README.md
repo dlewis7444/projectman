@@ -89,6 +89,7 @@ python -m pytest
 - Ctrl+click to open URLs and file paths
 - Process-tree CPU / RAM resource bar
 - [ntfy](https://ntfy.sh) push notifications on session completion
+  (`https://ntfy.sh` by default, or another ntfy server)
 - **Projects Admin Agent (PAA)** — background health monitor for your project tree
   ([details](#projects-admin-agent-paa))
 
@@ -267,7 +268,10 @@ quirks, see [Troubleshooting](#troubleshooting).
   `~/.grok/`. `-m` is a catalog model id. Claude’s `[1m]` suffix is stripped;
   a model that had it is given a 1M context window in the managed home. The
   xAI login is not used for these spawns, so a third-party endpoint never
-  sees that token. When the provider’s **Subagent** tier names a catalog
+  sees that token. Grok needs that per-model block to stay off the xAI
+  login, so a provider with no models is not used: Grok starts on its native
+  backend with a notice. Each spawn also removes any `auth.json` from the
+  managed home. When the provider’s **Subagent** tier names a catalog
   model, grok’s subagents use that model.
 - **Remote SSH:** a custom-provider grok spawn does not start. The managed
   home is on this machine and cannot be used on the remote host. Native grok

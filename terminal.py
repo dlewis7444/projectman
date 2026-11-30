@@ -270,6 +270,7 @@ class TerminalView(Gtk.Box):
         directly, but the default web browser can receive them as an argument
         and route them to its internal page.
         """
+        uri = terminal_links.normalize_launch_uri(uri)
         self._debug(f'launching {uri}')
         scheme = terminal_links.uri_scheme(uri)
         app = None
@@ -502,6 +503,9 @@ class TerminalView(Gtk.Box):
         # environ (HOME/USER would rewrite remote paths to the workstation user).
         from ssh_transport import build_ssh_spawn_argv, filter_remote_export_env
         remote_cwd = getattr(self._project, 'spawn_cwd', None) or self._project.path
+        # The prefix runs on this computer, in front of ssh. It comes from
+        # the harness (built-in or Settings → Harnesses → Remote spawn), not
+        # from the host binary field, which is the program exec'd remotely.
         ssh_argv = build_ssh_spawn_argv(
             prof.ssh_target,
             remote_cwd,
@@ -509,6 +513,7 @@ class TerminalView(Gtk.Box):
             filter_remote_export_env(env),
             batch=False,  # interactive: allow prompts if any
             connect_timeout=15,
+            local_prefix=harnesses.remote_spawn_prefix(self._adapter, self._settings),
         )
         return ssh_argv, None
 

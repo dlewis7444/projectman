@@ -113,6 +113,25 @@ def test_spawn_without_env():
     assert 'ANTHROPIC' not in remote
 
 
+def test_spawn_local_prefix_is_placed_in_front_of_ssh():
+    """A harness remote-spawn prefix runs locally, in front of ssh. The
+    remote command stays one token. Omitting the prefix leaves plain ssh."""
+    argv = build_ssh_spawn_argv(
+        'cage', '/remote/proj', ['grok', '--cwd', '/remote/proj'],
+        local_prefix=['grok', 'wrap'],
+    )
+    assert argv[:2] == ['grok', 'wrap']
+    ssh_at = argv.index('ssh')
+    assert ssh_at == 2
+    assert argv.index('-tt') < argv.index('cage')
+    assert argv[-2] == 'cage'
+    assert argv[-1].startswith('bash -lc ')
+    assert 'exec ' in argv[-1]
+    plain = build_ssh_spawn_argv('cage', '/remote/proj', ['claude'])
+    assert plain[0] == 'ssh'
+    assert 'wrap' not in plain
+
+
 def _remote_script_body(argv):
     """Unwrap ``bash -lc '…'`` single remote token to the inner script."""
     token = argv[-1]

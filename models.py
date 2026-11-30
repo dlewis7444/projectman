@@ -29,8 +29,15 @@ at spawn for custom providers only.
 import os
 import re
 import json
+import socket
+import uuid
+import urllib.error
 import urllib.request
 import urllib.parse
+
+from provider_apis import (
+    API_ANTHROPIC, API_OPENAI, api_base, harness_compat, models_for_family,
+)
 
 NATIVE_LABEL = 'Anthropic (native)'
 GROK_NATIVE_LABEL = 'Grok (native)'
@@ -213,7 +220,10 @@ def build_tier_options(providers, pid):
     """
     ids = ['']
     labels = [TIER_DEFAULT_LABEL]
-    for mid in _provider_models(providers, pid):
+    prov = providers.get(pid) if isinstance(providers, dict) else None
+    # Claude's tier editor. A provider that tags models by API family only
+    # offers the anthropic-capable ids here; an untagged catalog is unchanged.
+    for mid in models_for_family(prov, API_ANTHROPIC):
         ids.append(mid)
         labels.append(mid)
     return ids, labels
@@ -247,60 +257,145 @@ def normalize_model_id(mid):
     return without_1m_suffix(mid)
 
 
+def _ids_from_catalog(payload):
+    """Model ids from an OpenAI, Anthropic, or Ollama catalog body.
+
+    OpenAI and Anthropic use ``data[].id``. Ollama's ``/api/tags`` uses
+    ``models[].name``. The OpenAI Responses catalog uses ``models[].slug``.
+    """
+    if not isinstance(payload, dict):
+        return set()
+    found = set()
+    data = payload.get('data')
+    if isinstance(data, list):
+        for item in data:
+            if isinstance(item, dict) and isinstance(item.get('id'), str) and item['id']:
+                found.add(normalize_model_id(item['id']))
+    if found:
+        return found
+    models = payload.get('models')
+    if isinstance(models, list):
+        for item in models:
+            if not isinstance(item, dict):
+                continue
+            raw = item.get('id') or item.get('name') or item.get('slug')
+            if isinstance(raw, str) and raw:
+                found.add(normalize_model_id(raw))
+    return found
+
+
+def _model_list_attempts(base, key):
+    """``(url, headers)`` attempts, most specific shape first.
+
+    A base whose path already has a version segment (``/v1``, ``/v4``) is an
+    OpenAI-compatible root: the catalog is ``<base>/models``, not
+    ``<base>/v1/models``. Z.AI's coding endpoint is
+    ``https://api.z.ai/api/coding/paas/v4`` and answers 200 at ``/models``,
+    404 at ``/v1/models``. Unversioned roots (Ollama, Kimi, OpenCode Go)
+    still use ``/v1/models``, then Ollama's ``/api/tags``.
+    """
+    attempts = []
+    path = urllib.parse.urlsplit(base).path or ''
+    if _GROK_VERSIONED_PATH_RE.search(path):
+        headers = {}
+        if key:
+            headers['Authorization'] = f'Bearer {key}'
+            headers['x-api-key'] = key
+        attempts.append((f'{base}/models', headers))
+    attempts.append((
+        f'{base}/v1/models',
+        {'x-api-key': key, 'anthropic-version': '2023-06-01'},
+    ))
+    attempts.append((f'{base}/api/tags', {}))
+    return attempts
+
+
+def _host_down(exc):
+    """True when another path on the same host will fail the same way."""
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return True
+    reason = getattr(exc, 'reason', None)
+    return isinstance(reason, (TimeoutError, socket.timeout, OSError))
+
+
+def probe_provider_models(provider):
+    """List models at ``provider``, or explain why the list failed.
+
+    Returns ``(ids, None)`` with a non-empty set of normalized ids, or
+    ``(None, reason)`` where ``reason`` is a short phrase with no URL and
+    no credential. 4s timeout per attempt. A dead host is not retried on
+    the other paths. HTTP 404 falls through to the next shape; a 401 or
+    403 is remembered and reported when nothing else succeeds.
+
+    Sends ``User-Agent: ProjectMan``. OpenCode's gateway (Cloudflare in
+    front of ``opencode.ai``) answers 403 error 1010 to the default
+    ``Python-urllib`` agent.
+    """
+    if not isinstance(provider, dict):
+        return None, 'no provider'
+    base = (provider.get('base_url') or '').rstrip('/')
+    if not base:
+        return None, 'no base URL'
+    key = provider.get('api_key') or ''
+    timeout = 4
+    auth_rejected = False
+    saw_http = False
+    connect_msg = None
+
+    def _get(url, headers):
+        hdrs = {'User-Agent': 'ProjectMan'}
+        if headers:
+            hdrs.update(headers)
+        req = urllib.request.Request(url, headers=hdrs)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode('utf-8', 'replace'))
+
+    for url, headers in _model_list_attempts(base, key):
+        try:
+            ids = _ids_from_catalog(_get(url, headers))
+            saw_http = True
+            if ids:
+                return ids, None
+        except urllib.error.HTTPError as exc:
+            saw_http = True
+            if exc.code in (401, 403):
+                auth_rejected = True
+        except urllib.error.URLError as exc:
+            if _host_down(exc):
+                timed_out = isinstance(
+                    getattr(exc, 'reason', None), (TimeoutError, socket.timeout))
+                connect_msg = connect_msg or (
+                    'the server did not answer in time' if timed_out
+                    else 'could not connect')
+                break
+        except (TimeoutError, socket.timeout):
+            connect_msg = 'the server did not answer in time'
+            break
+        except Exception:
+            pass
+
+    if auth_rejected:
+        return None, 'the API key was rejected'
+    if connect_msg and not saw_http:
+        return None, connect_msg
+    if saw_http:
+        return None, 'that URL has no models list'
+    return None, connect_msg or 'could not list models'
+
+
 def list_provider_models(provider):
     """Probe a provider's endpoint for the models it offers, or ``None`` on
     failure.
 
     Advisory-only reachability check used by the provider editor's per-model
-    indicator. Tries an Anthropic-compatible ``<base_url>/v1/models`` first
-    (``x-api-key`` + ``anthropic-version`` headers, parse ``data[].id``), then
-    Ollama's ``<base_url>/api/tags`` (parse ``models[].name``). Returned ids are
-    ``normalize_model_id``-stripped. 4s timeout.
+    indicator. See :func:`probe_provider_models` for the URLs and the failure
+    reason. Returned ids are ``normalize_model_id``-stripped.
 
-    Returns a set of normalized model ids, or ``None`` if the provider shape is
-    bad or neither endpoint responds. Callers MUST keep the model regardless —
-    false negatives (id mismatch, tags, ``[1m]``) are expected, so this never
-    gates an add.
+    Callers MUST keep the model regardless — false negatives (id mismatch,
+    tags, ``[1m]``) are expected, so this never gates an add.
     """
-    if not isinstance(provider, dict):
-        return None
-    base = (provider.get('base_url') or '').rstrip('/')
-    if not base:
-        return None
-    key = provider.get('api_key') or ''
-    timeout = 4
-
-    def _get(url, headers=None):
-        req = urllib.request.Request(url, headers=headers or {})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode('utf-8', 'replace'))
-
-    # Anthropic-compatible /v1/models.
-    try:
-        payload = _get(f'{base}/v1/models',
-                       {'x-api-key': key, 'anthropic-version': '2023-06-01'})
-        data = payload.get('data') if isinstance(payload, dict) else None
-        if isinstance(data, list):
-            ids = {normalize_model_id(item['id']) for item in data
-                   if isinstance(item, dict) and isinstance(item.get('id'), str)}
-            if ids:
-                return ids
-    except Exception:
-        pass
-
-    # Ollama /api/tags.
-    try:
-        payload = _get(f'{base}/api/tags')
-        models = payload.get('models') if isinstance(payload, dict) else None
-        if isinstance(models, list):
-            ids = {normalize_model_id(item['name']) for item in models
-                   if isinstance(item, dict) and isinstance(item.get('name'), str)}
-            if ids:
-                return ids
-    except Exception:
-        pass
-
-    return None
+    ids, _reason = probe_provider_models(provider)
+    return ids
 
 
 def resolve_tier_model(settings, pid, tier):
@@ -314,7 +409,8 @@ def resolve_tier_model(settings, pid, tier):
     ``tier_models`` is per-provider (``{pid: {tier: model_id}}``); a missing
     pid entry is treated as all-default.
     """
-    models = _provider_models(settings.providers, pid)
+    prov = settings.providers.get(pid) if isinstance(settings.providers, dict) else None
+    models = models_for_family(prov, API_ANTHROPIC)
     val = ''
     tm = getattr(settings, 'tier_models', None)
     if isinstance(tm, dict):
@@ -340,7 +436,8 @@ def _explicit_tier_model(settings, pid, tier):
     the Sonnet tier and default subagents fall to CC's global default. See the
     no-forced-subagent policy (the maintainer 2026-06-17).
     """
-    models = _provider_models(settings.providers, pid)
+    prov = settings.providers.get(pid) if isinstance(settings.providers, dict) else None
+    models = models_for_family(prov, API_ANTHROPIC)
     tm = getattr(settings, 'tier_models', None)
     if isinstance(tm, dict):
         sub = tm.get(pid)
@@ -420,7 +517,7 @@ def build_spawn_env(settings, project_path):
     base_url = prov.get('base_url', '')
     api_key = prov.get('api_key', '') or ''
     env = dict(os.environ)
-    env['ANTHROPIC_BASE_URL'] = base_url
+    env['ANTHROPIC_BASE_URL'] = api_base(prov, API_ANTHROPIC)
     env['ANTHROPIC_AUTH_TOKEN'] = api_key
     env['ANTHROPIC_API_KEY'] = ''   # empty — the anti-3rd-party-block shape
     # Verbatim tier ids (1M flag is stored on the model id by the UI toggle).
@@ -674,7 +771,36 @@ def _grok_search_mcp_section(provider_id):
     ])
 
 
-def _grok_model_section(stripped_id, had_1m, base):
+def _opencode_session_value(session_id):
+    """Header value for one Grok process.
+
+    Resume reuses the harness session id, so the same conversation keeps
+    the same OpenCode route. A fresh spawn has no id yet; a new ``ses-``
+    value lives for that process via the environment.
+    """
+    if isinstance(session_id, str):
+        safe = re.sub(r'[^A-Za-z0-9._-]', '', session_id.strip())[:80]
+        if safe:
+            return 'ses-' + safe
+    return 'ses-' + uuid.uuid4().hex
+
+
+def _grok_openai_bases(provider):
+    """``(upstream, grok_base)`` for this provider's OpenAI API.
+
+    ``upstream`` is the real gateway. ``grok_base`` is what Grok is told to
+    call. When this provider's Grok compat lists strip fields, that is the
+    loopback forwarder. No strip list means Grok calls the gateway directly.
+    """
+    upstream = api_base(provider, API_OPENAI) if isinstance(provider, dict) else ''
+    fields = harness_compat(provider, 'grok')['strip_message_fields']
+    if not fields:
+        return upstream, upstream
+    from strict_chat_proxy import ensure_strict_chat_proxy
+    return upstream, ensure_strict_chat_proxy(upstream, fields)
+
+
+def _grok_model_section(stripped_id, had_1m, base, session_header=''):
     """One PM-owned ``[model."<id>"]`` section. ``env_key`` (never a literal
     key) keeps secrets out of this file. A catalog id that carried Claude's
     ``[1m]`` suffix emits ``context_window = 1048576`` — the suffix is the
@@ -682,7 +808,12 @@ def _grok_model_section(stripped_id, had_1m, base):
     side works the same way; no network probing at spawn time). Caveat: if
     the account tier caps the model below 1M, the server will
     context-overflow past the cap — tiers cannot be probed from the endpoint
-    row."""
+    row.
+
+    A non-empty ``session_header`` names ``PM_COMPAT_SESSION``. Grok copies
+    that env var onto the header at client build. The value is not written
+    into the file.
+    """
     lines = [
         f'[model.{_toml_str(stripped_id)}]',
         f'model = {_toml_str(stripped_id)}',
@@ -691,6 +822,10 @@ def _grok_model_section(stripped_id, had_1m, base):
     ]
     if had_1m:
         lines.append('context_window = 1048576')
+    if session_header:
+        lines.append(
+            'env_http_headers = { %s = "PM_COMPAT_SESSION" }'
+            % _toml_str(session_header))
     return '\n'.join(lines)
 
 
@@ -789,14 +924,10 @@ def _grok_first_catalog_model(provider):
     for ``[models] session_summary`` — grok's aux session-title calls need a
     concrete provider model (built-in ids fail silently on custom endpoints).
     '' when the catalog is empty (key omitted entirely)."""
-    if isinstance(provider, dict):
-        raw = provider.get('models')
-        if isinstance(raw, list):
-            for m in raw:
-                if isinstance(m, str):
-                    stripped = without_1m_suffix(m)
-                    if stripped:
-                        return stripped
+    for m in models_for_family(provider, API_OPENAI):
+        stripped = without_1m_suffix(m)
+        if stripped:
+            return stripped
     return ''
 
 
@@ -810,10 +941,8 @@ def _grok_subagent_pin(provider, subagent_tier):
     stripped = without_1m_suffix(subagent_tier)
     if not stripped or not isinstance(provider, dict):
         return ''
-    raw = provider.get('models')
-    if not isinstance(raw, list):
-        return ''
-    catalog = {without_1m_suffix(m) for m in raw if isinstance(m, str)}
+    catalog = {without_1m_suffix(m)
+               for m in models_for_family(provider, API_OPENAI)}
     return stripped if stripped in catalog else ''
 
 
@@ -834,17 +963,12 @@ def _grok_model_entries(provider):
     (Claude's flag is meaningless to grok), deduped on the stripped id (any
     variant flagged → context_window), sorted for determinism."""
     entries = {}
-    if isinstance(provider, dict):
-        raw = provider.get('models')
-        if isinstance(raw, list):
-            for m in raw:
-                if not isinstance(m, str):
-                    continue
-                stripped = without_1m_suffix(m)
-                if not stripped:
-                    continue
-                had = entries.get(stripped, False)
-                entries[stripped] = had or is_1m_model_id(m)
+    for m in models_for_family(provider, API_OPENAI):
+        stripped = without_1m_suffix(m)
+        if not stripped:
+            continue
+        had = entries.get(stripped, False)
+        entries[stripped] = had or is_1m_model_id(m)
     return sorted(entries.items())
 
 
@@ -869,6 +993,30 @@ def _managed_hook_json():
         'hooks': hooks,
     }
     return json.dumps(doc, indent=2) + '\n'
+
+
+_GROK_SESSION_FILE = 'auth.json'
+
+
+def _purge_stray_xai_session(home):
+    """Delete grok's ``auth.json`` from a managed home.
+
+    A managed home is sessionless by design (see the WHY note above). Grok
+    signs in to xAI inside one whenever the selected model has no credential
+    of its own — an empty catalog writes no BYOK blocks, so grok runs its
+    ``auth: inline auth flow`` and stores an xAI OIDC token here (Z.AI,
+    2026-11-29). That token outranks ``XAI_API_KEY`` for every model without
+    a block, so a ``/model`` pick from grok's prefetched list would send it to
+    the provider. This is grok's own documented sign-out (``grok logout``, or
+    delete ``auth.json``). Only the managed home's file: its contents are
+    never read, the lock siblings stay, and nothing under ~/.grok/ is touched.
+    A grok still running in the home may write it again; the next spawn
+    removes it again. Best-effort: an OS error (not ours to fix) is ignored.
+    """
+    try:
+        os.remove(os.path.join(str(home), _GROK_SESSION_FILE))
+    except OSError:
+        pass
 
 
 def ensure_grok_home(provider_id, provider=None, subagent_tier=''):
@@ -902,14 +1050,18 @@ def ensure_grok_home(provider_id, provider=None, subagent_tier=''):
     ``[marketplace]`` + PM sections; unreadable file (EACCES) → left alone;
     all writes atomic (mkstemp + os.replace, config chmod 0600). Foreign
     files in the home (grok's sessions/, models_cache.json, logs/, ...) are
-    never touched, and nothing is ever written under ~/.grok/.
+    never touched, and nothing is ever written under ~/.grok/. The one
+    exception is a stray ``auth.json`` — a cached xAI session, which this
+    home must never hold — deleted on every run (see
+    :func:`_purge_stray_xai_session`).
     """
     home = grok_home_dir(provider_id)
     os.makedirs(home, exist_ok=True)
+    _purge_stray_xai_session(home)
 
     base_url = provider.get('base_url', '') if isinstance(provider, dict) else ''
     entries = _grok_model_entries(provider)
-    base = _grok_base_url(base_url)
+    upstream, base = _grok_openai_bases(provider)
     summary = _grok_first_catalog_model(provider)
     subagent = _grok_subagent_pin(provider, subagent_tier)
     search_url = (provider.get('search_url') or '').strip() \
@@ -927,8 +1079,10 @@ def ensure_grok_home(provider_id, provider=None, subagent_tier=''):
                 '[subagents.models]\ngeneral-purpose = ' + _toml_str(subagent))
         if search_block:
             sections.append(search_block)
-        sections.extend(_grok_model_section(mid, had_1m, base)
-                        for mid, had_1m in entries)
+        header = harness_compat(provider, 'grok')['session_header']
+        sections.extend(
+            _grok_model_section(mid, had_1m, base, session_header=header)
+            for mid, had_1m in entries)
         return sections
 
     cfg_path = os.path.join(str(home), 'config.toml')
@@ -983,7 +1137,43 @@ def ensure_grok_home(provider_id, provider=None, subagent_tier=''):
     return str(home)
 
 
-def build_grok_spawn_env(settings, project_path):
+def grok_usable_provider(settings, project_path):
+    """``(pid, prov, reason)`` for grok's effective custom provider — the ONE
+    definition of "usable", shared by :func:`build_grok_spawn_env` and
+    ``harnesses._grok_continue_uses_native_home`` (they must agree: a spawn
+    that falls back to native has to continue like native too).
+
+    ``('', None, None)`` — native (no provider for this project).
+    ``(pid, prov, None)`` — usable. ``(pid, None, reason)`` — requested but
+    unusable, so the spawn degrades to native with that reason: a missing
+    record, no ``base_url``, or NO OpenAI-family models. The last is not
+    cosmetic: grok's auth carrier on a custom endpoint is the per-model BYOK
+    block, so an empty catalog leaves the selected model with no credential.
+    Grok then starts its xAI sign-in and, once signed in, sends that xAI OIDC
+    token to the provider (Z.AI, 2026-11-29: ``auth: inline auth flow``, then
+    401 ``token expired or incorrect`` from api.z.ai on every turn). A pinned
+    model does not rescue an empty catalog: the pin names ``-m`` but still
+    gets no block. Re-probed the same day on grok 1.0.92 against a local
+    stub: a block-less home is ``Not signed in`` (headless) after
+    ``auth: first-party API key probe → Unusable``; a home with blocks
+    authenticates as ``xai.api_key`` and never starts the sign-in.
+    """
+    pid = settings.effective_provider(project_path, 'grok')
+    if not pid:
+        return ('', None, None)
+    prov = settings.providers.get(pid) if isinstance(settings.providers, dict) else None
+    if not isinstance(prov, dict):
+        return (pid, None, f"provider '{pid}' is not configured")
+    name = prov.get('name') or pid
+    if not prov.get('base_url'):
+        return (pid, None, f"provider '{name}' has no base_url")
+    if not _grok_model_entries(prov):
+        return (pid, None,
+                f"provider '{name}' has no models — add one in Settings → Models")
+    return (pid, prov, None)
+
+
+def build_grok_spawn_env(settings, project_path, session_id=None):
     """Build the env override for a grok spawn, or report a native fallback.
 
     Mirrors :func:`build_spawn_env`'s contract for Grok Build's custom
@@ -998,14 +1188,15 @@ def build_grok_spawn_env(settings, project_path):
     (``[models] session_summary``), pins subagent spawns when the provider's
     Subagent tier names a catalog model (``[subagents.models]``), and drops
     the hosted web_search tool (``disable_web_search = true`` — broken on
-    custom endpoints). The
-    managed home is what keeps the xAI session token off third-party
-    endpoints (no cached token exists there) and carries the status-bridge
+    custom endpoints). The managed home is what keeps the xAI session token
+    off third-party endpoints (no cached token exists there; a stray
+    ``auth.json`` is removed at ensure time) and carries the status-bridge
     hook wiring; sessions/config/memory for custom-provider spawns live
     there, never in ``~/.grok``. Native → ``(None, None)`` (grok uses its own
     xAI creds and native home, byte-identical to pre-provider behavior);
-    unusable custom provider → ``(None, reason)`` so the UI surfaces the same
-    provider-unavailable toast shape as claude.
+    unusable custom provider (no base_url, or no models — see
+    :func:`grok_usable_provider`) → ``(None, reason)`` so the UI surfaces the
+    same provider-unavailable toast shape as claude.
 
     The model rides ``-m`` argv (see :func:`resolve_grok_model`) — never env:
     ``GROK_MODEL`` does not exist, and no other ``GROK_*`` var is set here.
@@ -1013,20 +1204,15 @@ def build_grok_spawn_env(settings, project_path):
     through any ambient ``GROK_*``/``XAI_API_KEY`` shell exports unchanged —
     intentional, the same posture as claude native inheriting ``ANTHROPIC_*``.
     """
-    pid = settings.effective_provider(project_path, 'grok')
-    if not pid:
-        return (None, None)
-    prov = settings.providers.get(pid) if isinstance(settings.providers, dict) else None
-    if not isinstance(prov, dict) or not prov.get('base_url'):
-        name = prov.get('name') or pid if isinstance(prov, dict) else pid
-        if not isinstance(prov, dict):
-            reason = f"provider '{pid}' is not configured"
-        else:
-            reason = f"provider '{name}' has no base_url"
+    pid, prov, reason = grok_usable_provider(settings, project_path)
+    if prov is None:
         return (None, reason)
     env = dict(os.environ)
-    env['GROK_MODELS_BASE_URL'] = _grok_base_url(prov.get('base_url', ''))
+    _upstream, grok_base = _grok_openai_bases(prov)
+    env['GROK_MODELS_BASE_URL'] = grok_base
     env['XAI_API_KEY'] = prov.get('api_key', '') or 'dummy'
+    if harness_compat(prov, 'grok')['session_header']:
+        env['PM_COMPAT_SESSION'] = _opencode_session_value(session_id)
     subagent_tier = ''
     tm = getattr(settings, 'tier_models', None)
     if isinstance(tm, dict):
@@ -1053,8 +1239,8 @@ def resolve_grok_model(settings, project_path):
     pin = settings.effective_model(project_path)
     if not pid:
         return pin or None
-    models = [without_1m_suffix(m)
-              for m in _provider_models(getattr(settings, 'providers', None), pid)]
+    prov = settings.providers.get(pid) if isinstance(settings.providers, dict) else None
+    models = [without_1m_suffix(m) for m in models_for_family(prov, API_OPENAI)]
     if pin:
         stripped = without_1m_suffix(pin)
         if not models or stripped in models:
