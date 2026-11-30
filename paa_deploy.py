@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import os
 import shutil
-import subprocess
 from dataclasses import dataclass
 
 from harnesses import SpawnPlan, get_adapter
@@ -100,7 +99,8 @@ def deploy_paa_harness(src_dir, projects_dir):
     """Install harness files under ``projects_dir/.project-admin-agent``.
 
     Writes AGENTS.md and AGENTS-SUPPLEMENT.md only (no CLAUDE.md dual-write).
-    Creates ``USER.md`` once. Refreshes ``project-snapshot.md`` best-effort.
+    Creates ``USER.md`` once. Copies ``paa_snapshot.py`` beside
+    ``gather-context.sh``. Does not refresh ``project-snapshot.md``.
     Returns the harness directory path.
     """
     files = resolve_paa_package_files(src_dir)
@@ -118,18 +118,16 @@ def deploy_paa_harness(src_dir, projects_dir):
     shutil.copy2(files['gather'], gather_dst)
     os.chmod(gather_dst, 0o755)
 
+    snapshot_src = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), 'paa_snapshot.py')
+    snapshot_dst = os.path.join(system_dir, 'paa_snapshot.py')
+    shutil.copy2(snapshot_src, snapshot_dst)
+    os.chmod(snapshot_dst, 0o644)
+
     user_md = os.path.join(paa_dir, 'USER.md')
     if not os.path.exists(user_md):
         with open(user_md, 'w') as f:
             f.write(_USER_MD_STUB)
-
-    try:
-        subprocess.run(
-            [gather_dst], cwd=system_dir,
-            capture_output=True, timeout=10,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        pass
 
     return paa_dir
 

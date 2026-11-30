@@ -518,6 +518,43 @@ def test_grok_custom_provider_pick_writes_override(tmp_path):
     assert saves and refreshes and restarts == [PATH]
 
 
+def test_grok_native_pick_pins_explicit_native(tmp_path):
+    """BINDING: picking 'Grok (native)' when the GROK HARNESS DEFAULT is a
+    custom provider must pin explicit native ('') — not pop the pin.
+
+    Regression (2026-10-24): the native sentinels popped the per-project
+    override instead of pinning '', so the pick fell straight back to
+    provider_defaults['grok'] (e.g. OpenCode Go). The radio repainted where
+    it already was and the subtitle kept the (Provider) suffix — the user
+    saw "nothing happens". ``effective_provider`` reads a present-but-empty
+    override as explicit native, which defeats the harness default.
+    """
+    from window import AppWindow
+    from models import NATIVE_GROK
+
+    s = Settings(
+        providers=_providers(),
+        provider_defaults={'claude': 'ollama', 'grok': 'kimi-code'},
+        harness_default='grok',
+    )
+    saves = []
+    restarts = []
+    refreshes = []
+    fake = types.SimpleNamespace(
+        _settings=s,
+        _find_project=lambda path: types.SimpleNamespace(
+            name='proj', host_id=HOST, path=path),
+        _refresh_sidebar_models=lambda: refreshes.append(True),
+        _maybe_prompt_restart=lambda path: restarts.append(path),
+    )
+    s.save = lambda path=None: saves.append(True)
+
+    AppWindow._on_project_model_change(fake, object(), PATH, NATIVE_GROK)
+    assert s.provider_overrides.get(REF) == ''
+    assert s.effective_provider(PATH, 'grok') == ''
+    assert saves and refreshes and restarts == [PATH]
+
+
 def test_opencode_custom_provider_pick_still_ignored(tmp_path):
     """OpenCode/Kimi remain native-only: a custom pick is silently ignored
     (no override written, no save, no restart prompt)."""

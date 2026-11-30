@@ -189,10 +189,15 @@ def build_ssh_spawn_argv(
     *,
     batch: bool = True,
     connect_timeout: int = 5,
+    local_prefix: Sequence[str] | None = None,
 ) -> list[str]:
     """Full local argv to spawn an interactive remote session (VTE).
 
     ``ssh … -tt target bash -lc <remote_command>`` — ``-tt`` forces a TTY.
+
+    *local_prefix* is a harness-defined argv placed in front of ``ssh`` on
+    this machine (see ``harnesses.remote_spawn_prefix``). Empty or omitted
+    means plain ssh. Capture SSH does not use this builder.
     """
     remote = build_remote_shell_command(
         remote_cwd, argv, filter_remote_export_env(env),
@@ -203,9 +208,13 @@ def build_ssh_spawn_argv(
     # base is [ssh, opts…, target]; insert -tt before target.
     # One remote command token (not bash / -lc / script as three argv) so
     # OpenSSH does not re-parse and empty $HOME — see Add Host remote-path bug.
-    return base[:-1] + [
+    spawned = base[:-1] + [
         '-tt', base[-1], f'bash -lc {shlex.quote(remote)}',
     ]
+    prefix = [str(tok) for tok in (local_prefix or ()) if str(tok)]
+    if prefix:
+        return [*prefix, *spawned]
+    return spawned
 
 
 def build_remote_capture_argv(

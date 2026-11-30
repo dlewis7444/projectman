@@ -1,6 +1,8 @@
+import os
 import re
+from pathlib import Path
 
-from terminal_links import URI_SCHEME_PATTERN, uri_scheme
+from terminal_links import URI_SCHEME_PATTERN, normalize_launch_uri, uri_scheme
 
 
 def _matches(text):
@@ -42,3 +44,26 @@ def test_uri_scheme_is_lowercase():
 def test_uri_scheme_rejects_non_scheme_uris():
     assert uri_scheme('/tmp/file') is None
     assert uri_scheme('mailto:user@example.com') is None
+
+
+def test_file_tilde_host_expands_to_local_home():
+    raw = 'file://~/.ProjectMan/projects/general/docs/x.pdf'
+    assert normalize_launch_uri(raw) == Path(
+        os.path.expanduser('~/.ProjectMan/projects/general/docs/x.pdf')
+    ).as_uri()
+
+
+def test_file_tilde_in_path_expands():
+    assert normalize_launch_uri('file:///~/docs/x.pdf') == Path(
+        os.path.expanduser('~/docs/x.pdf')).as_uri()
+    assert normalize_launch_uri('file:///~/.ProjectMan/x.pdf') == Path(
+        os.path.expanduser('~/.ProjectMan/x.pdf')).as_uri()
+
+
+def test_non_tilde_uris_are_unchanged():
+    https = 'https://example.com/~user/a'
+    absolute = 'file:///tmp/x'
+    local_host = 'file://localhost/tmp/x'
+    assert normalize_launch_uri(https) == https
+    assert normalize_launch_uri(absolute) == absolute
+    assert normalize_launch_uri(local_host) == local_host

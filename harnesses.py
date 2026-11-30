@@ -1439,16 +1439,133 @@ def parse_grok_session_list(text, *, cap=_SESSIONS_CAP):
     return refs
 
 
+# Grok 1.0.70 ``-c`` sorts by ``summary.json`` ``last_active_at``. One process
+# can load an older session and then start a new one in-process. On shutdown
+# it finalizes every session it loaded, and the previously loaded session is
+# written last, so its stamp is newer than the conversation on screen. The
+# next ``grok -c`` reopens the old session, and that open stamps it again.
+# ``prompt_history.jsonl`` is appended only when the user sends a prompt, so
+# its last ``session_id`` is the conversation to resume. Do not sort by
+# ``grok sessions list`` or ``last_active_at`` — both follow the bad stamp.
+_GROK_SESSION_ID_RE = re.compile(
+    r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-'
+    r'[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$')
+# Bound the read. A prompt history of a few MB is normal; an 8MB tail still
+# holds the last record unless one prompt itself exceeds the cap.
+_PROMPT_HISTORY_READ_MAX = 8 * 1024 * 1024
+
+
+def native_grok_home():
+    """Native Grok home (``~/.grok``). Tests replace this.
+
+    Custom-provider spawns set ``GROK_HOME`` to a managed sessionless home.
+    This function is only for the native continue lookup and must not follow
+    that env var.
+    """
+    return os.path.expanduser('~/.grok')
+
+
+def grok_cwd_session_dir(cwd, grok_home=None):
+    """Directory Grok uses for one working directory's sessions.
+
+    Layout: ``<home>/sessions/<percent-encoded absolute cwd>/``.
+    """
+    import urllib.parse
+    home = native_grok_home() if grok_home is None else grok_home
+    encoded = urllib.parse.quote(os.path.abspath(cwd), safe='')
+    return os.path.join(home, 'sessions', encoded)
+
+
+def last_prompt_history_session_id(history_path):
+    """Last UUID ``session_id`` in ``prompt_history.jsonl``, or None.
+
+    Incomplete trailing lines (a concurrent append) are skipped. Never raises.
+    """
+    import json as _json
+    try:
+        with open(history_path, 'rb') as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            start = 0
+            if size > _PROMPT_HISTORY_READ_MAX:
+                start = size - _PROMPT_HISTORY_READ_MAX
+            fh.seek(start)
+            data = fh.read()
+    except OSError:
+        return None
+    if start and data:
+        newline = data.find(b'\n')
+        if newline == -1:
+            return None
+        data = data[newline + 1:]
+    last = None
+    for raw in data.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            obj = _json.loads(line)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(obj, dict):
+            continue
+        sid = obj.get('session_id')
+        if isinstance(sid, str) and _GROK_SESSION_ID_RE.match(sid):
+            last = sid
+    return last
+
+
+def resolve_native_grok_continue(cwd, *, grok_home=None):
+    """How a local native continue should start.
+
+    Returns ``('resume', session_id)``, ``('fresh', None)``, or
+    ``('continue', None)``.
+
+    ``continue`` keeps today's ``grok -c`` (no prompt history). ``fresh``
+    is a history id whose session directory is gone: do not fall through to
+    ``grok -c``, which can prefer an older shutdown-stamped session.
+    ``resume`` is ``grok -r <id>`` for the last prompt's session.
+    """
+    if not cwd:
+        return ('continue', None)
+    base = grok_cwd_session_dir(cwd, grok_home)
+    sid = last_prompt_history_session_id(
+        os.path.join(base, 'prompt_history.jsonl'))
+    if not sid:
+        return ('continue', None)
+    if os.path.isdir(os.path.join(base, sid)):
+        return ('resume', sid)
+    return ('fresh', None)
+
+
+def _grok_continue_uses_native_home(settings, project_path):
+    """True when this spawn uses ``~/.grok``, not a managed ``GROK_HOME``.
+
+    Same split as ``models.build_grok_spawn_env`` — literally: both ask
+    ``models.grok_usable_provider``, so no provider, or an unusable one
+    (no base_url, or no models), falls back to native. A usable custom
+    provider is sessionless and must stay on ``grok -c``.
+    """
+    from models import grok_usable_provider
+    _pid, prov, _reason = grok_usable_provider(settings, project_path)
+    return prov is None
+
+
 class GrokAdapter:
     """xAI "Grok Build" adapter — backend #2 (P3), full capabilities.
 
     Spawn modes:
       * ``fresh``    — ``grok``
-      * ``continue`` — ``grok -c`` with the trap/fallback wrapper. The probe
-        (probe.md Q1) observed ``grok -c`` exits 1 with "No session found for
-        current directory" when there's nothing to continue — clean, claude-like
-        — so ``caps.continue_falls_back_to_fresh=True`` and the standard
-        ``-c || fresh`` wrapper applies unchanged (F1).
+      * ``continue`` — local native: ``grok -r <id>`` for the last
+        ``prompt_history.jsonl`` session when that session directory exists,
+        falling back to a fresh ``grok`` (not ``grok -c``). No history keeps
+        ``grok -c`` with the trap/fallback wrapper. The probe (probe.md Q1)
+        observed ``grok -c`` exits 1 with "No session found for current
+        directory" when there's nothing to continue — clean, claude-like —
+        so ``caps.continue_falls_back_to_fresh=True``. Custom-provider and
+        remote continues stay on ``grok -c`` (the managed home is sessionless;
+        remote history is on the other host, and the SSH argv rebuild turns
+        every bash continue wrapper back into ``-c``).
       * ``resume``   — ``grok -r <id>`` (F2: ids are UUIDv7 from
         ``grok sessions list``; local-id resume is auth-free per the probe).
 
@@ -1489,6 +1606,10 @@ class GrokAdapter:
     # the curl one-liner from the README's "Installing Grok Build".
     install_hint = 'Install: curl -fsSL https://x.ai/cli/install.sh | bash'
     install_command = 'curl -fsSL https://x.ai/cli/install.sh | bash'
+    # Local argv in front of ssh for interactive remote sessions. ``grok wrap``
+    # forwards OSC 52 to this computer's clipboard. VTE does not. Override or
+    # clear it with harnesses['grok']['remote_spawn'] (Settings → Harnesses).
+    remote_spawn_prefix = ('grok', 'wrap')
     caps = HarnessCaps(
         continue_=True,
         resume_by_id=True,
@@ -1551,6 +1672,39 @@ class GrokAdapter:
         return ([self._binary(settings)] + self._model_args(settings, project)
                 + ['-r', session_id])
 
+    def _continue_choice(self, settings, project):
+        """``resolve_native_grok_continue`` for a local native project.
+
+        Remote projects and usable custom providers stay on ``('continue',
+        None)`` so the spawn remains ``grok -c``.
+        """
+        if project is None:
+            return ('continue', None)
+        try:
+            from remote_sessions import is_remote_project
+            if is_remote_project(project):
+                return ('continue', None)
+        except Exception:
+            return ('continue', None)
+        path = getattr(project, 'path', None) or ''
+        if not path or not _grok_continue_uses_native_home(settings, path):
+            return ('continue', None)
+        return resolve_native_grok_continue(path)
+
+    def _continue_spawn_argv(self, settings, project):
+        """Argv for continue mode: ``-r`` wrapper, fresh, or ``-c`` wrapper."""
+        fresh = self.fresh_argv(settings, project)
+        kind, sid = self._continue_choice(settings, project)
+        if kind == 'fresh':
+            return fresh
+        if kind == 'resume':
+            cont = self.resume_argv(settings, project, sid)
+        else:
+            cont = self.continue_argv(settings, project)
+        return build_continue_wrapper(
+            cont, fresh, fallback=self.caps.continue_falls_back_to_fresh,
+        )
+
     def spawn_plan(self, settings, project, mode, session_id=None):
         """Uniform spawn contract (A4). Env delegates to
         ``models.build_grok_spawn_env``: custom Settings provider → derived
@@ -1560,9 +1714,10 @@ class GrokAdapter:
         ``fallback_reason`` (same toast shape as claude).
 
         For ``continue`` the model flag folds INTO the fallback wrapper so BOTH
-        the ``grok -c`` attempt and the bare-``grok`` fallback carry
-        ``-m <model>`` (mirrors opencode's review-n3 fix): the flag-file content
-        is ``grok -m <model> -c || grok -m <model>``.
+        halves carry ``-m <model>``. Local native continue resumes the last
+        prompt-history session (``grok -m <model> -r <id> || grok -m <model>``)
+        when that session directory exists. With no history the flag-file
+        content stays ``grok -m <model> -c || grok -m <model>``.
         """
         if mode == 'resume':
             if not session_id:
@@ -1571,15 +1726,12 @@ class GrokAdapter:
         elif mode == 'fresh':
             argv = self.fresh_argv(settings, project)
         elif mode == 'continue':
-            argv = build_continue_wrapper(
-                self.continue_argv(settings, project),
-                self.fresh_argv(settings, project),
-                fallback=self.caps.continue_falls_back_to_fresh,
-            )
+            argv = self._continue_spawn_argv(settings, project)
         else:
             raise ValueError(f"unknown spawn mode: {mode!r}")
         from models import build_grok_spawn_env
-        env, reason = build_grok_spawn_env(settings, project.path)
+        env, reason = build_grok_spawn_env(
+            settings, project.path, session_id=session_id)
         return SpawnPlan(argv=argv, env=env, fallback_reason=reason)
 
     # --- headless contract (PAA scans + chat_turn) -------------------------
@@ -1665,7 +1817,8 @@ class GrokAdapter:
         if path:
             # Non-empty path only: '' is the PAA native-only invariant.
             from models import build_grok_spawn_env, resolve_grok_model
-            provider_env, _reason = build_grok_spawn_env(settings, path)
+            provider_env, _reason = build_grok_spawn_env(
+                settings, path, session_id=session_id)
             if model is None:
                 try:
                     model = resolve_grok_model(settings, path)
@@ -1755,19 +1908,28 @@ class GrokAdapter:
     def zellij_continue_command(self, settings, project=None):
         """Flag-file content. The model folds into BOTH halves (like opencode)
         so the create pane's continue-or-fresh both target the chosen grok
-        model key: ``grok -m <model> -c || grok -m <model>``. The fallback is
-        the adapter's declared policy (M-P3.3), not the builder's hardcode.
+        model key. Local native continue with a prompt-history session is
+        ``grok -m <model> -r <id> || grok -m <model>``. Otherwise
+        ``grok -m <model> -c || grok -m <model>``. The fallback is the
+        adapter's declared policy (M-P3.3), not the builder's hardcode.
+        The id is resolved when the zellij session is created. A later
+        in-process ``session/new`` is picked up the next time that command
+        is written.
         """
         fallback = self.caps.continue_falls_back_to_fresh
         if project is None:
             return build_zellij_continue_command(
                 [self._binary(settings), '-c'], [self._binary(settings)],
                 fallback=fallback)
-        return build_zellij_continue_command(
-            self.continue_argv(settings, project),
-            self.fresh_argv(settings, project),
-            fallback=fallback,
-        )
+        fresh = self.fresh_argv(settings, project)
+        kind, sid = self._continue_choice(settings, project)
+        if kind == 'fresh':
+            return shlex.join(fresh)
+        if kind == 'resume':
+            cont = self.resume_argv(settings, project, sid)
+        else:
+            cont = self.continue_argv(settings, project)
+        return build_zellij_continue_command(cont, fresh, fallback=fallback)
 
     def zellij_spawn_env(self, settings, project):
         """Env override for a NEW zellij session's server, or ``(None, None)`` (A3/M3).
@@ -2233,6 +2395,49 @@ ADAPTERS = {
 }
 
 DEFAULT_HARNESS = 'claude'
+
+
+def parse_remote_spawn(value) -> list[str]:
+    """Turn a ``remote_spawn`` setting into local argv tokens.
+
+    ``""`` and ``None`` mean no prefix. A string is split with ``shlex``
+    (quotes work). A list or tuple is used as tokens. Unbalanced quotes
+    become one token so a bad edit cannot crash a spawn.
+    """
+    if value is None:
+        return []
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return []
+        try:
+            return shlex.split(text)
+        except ValueError:
+            return [text]
+    if isinstance(value, (list, tuple)):
+        return [str(tok) for tok in value if str(tok).strip()]
+    return []
+
+
+def remote_spawn_prefix(adapter, settings) -> list[str]:
+    """Local argv placed in front of ssh for an interactive remote session.
+
+    ``settings.harnesses[<id>]['remote_spawn']`` wins when that key is
+    present, including an empty string (no prefix). When the key is absent,
+    the adapter's ``remote_spawn_prefix`` is used. Harnesses with no default
+    spawn ssh alone. Capture SSH (health, session list, file reads) does
+    not call this.
+    """
+    hid = getattr(adapter, 'id', '') or ''
+    harnesses_map = getattr(settings, 'harnesses', None)
+    if isinstance(harnesses_map, dict):
+        cfg = harnesses_map.get(hid)
+        if isinstance(cfg, dict) and 'remote_spawn' in cfg:
+            return parse_remote_spawn(cfg.get('remote_spawn'))
+    default = getattr(adapter, 'remote_spawn_prefix', ()) or ()
+    if isinstance(default, str):
+        return parse_remote_spawn(default)
+    return parse_remote_spawn(list(default))
 
 
 # ---------------------------------------------------------------------------

@@ -3,10 +3,39 @@ import os
 import re
 import json
 import tempfile
+import urllib.parse
 from dataclasses import dataclass, asdict, field
 
 
 DEFAULT_SETTINGS_PATH = os.path.expanduser('~/.ProjectMan/settings.json')
+
+# ntfy publish target. Empty server at publish time means this origin.
+# Topic names are the ntfy rule: letters, digits, '-' and '_', 1–64 chars.
+DEFAULT_NTFY_SERVER = 'https://ntfy.sh'
+_NTFY_TOPIC_RE = re.compile(r'^[-_A-Za-z0-9]{1,64}$')
+
+
+def ntfy_publish_url(server: str, topic: str) -> str | None:
+    """Return ``{server}/{topic}``, or None when either part is unusable.
+
+    ``server`` is an http(s) origin with no path, user, query, or fragment.
+    A blank server falls back to ``https://ntfy.sh``.
+    """
+    topic = (topic or '').strip()
+    if not _NTFY_TOPIC_RE.fullmatch(topic):
+        return None
+    base = (server or '').strip().rstrip('/')
+    if not base:
+        base = DEFAULT_NTFY_SERVER
+    parsed = urllib.parse.urlsplit(base)
+    if parsed.scheme not in ('http', 'https') or not parsed.hostname:
+        return None
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        return None
+    if parsed.path not in ('', '/'):
+        return None
+    return f'{parsed.scheme}://{parsed.netloc}/{topic}'
+
 
 # One-shot migration only: legacy spawn auto-appended ``[1m]`` for model ids
 # matching this pattern when used on Opus/Fable. After migration the UI toggle
@@ -200,11 +229,18 @@ class Settings:
     paa_scan_model: str = 'haiku'
     paa_stale_days: int = 60
     ntfy_enabled: bool = False
+    # Origin only (https://ntfy.sh or a self-hosted server). Topic is separate.
+    ntfy_server: str = DEFAULT_NTFY_SERVER
     ntfy_topic: str = ''
     # --- Model layer (Claude-Only + first-class model axis, 2026-06) ---
     # providers: {provider_id: {"name": str, "base_url": str, "api_key": str,
     #                           "models": [str, ...],
-    #                           "max_context_tokens": int  # optional
+    #                           "max_context_tokens": int,  # optional
+    #                           "compat": {harness_id: {
+    #                               "strip_message_fields": [str, ...],
+    #                               "session_header": str,
+    #                           }},  # optional; absent → a preset may fill it.
+    #                                    # {} turns the preset's compat off.
     #                          }}
     #   ``models`` is a LIST of free-text model-id strings. A trailing ``[1m]``
     #   is the per-model 1M-context flag (CC strips it before the API call);
@@ -255,6 +291,9 @@ class Settings:
     # Multi-harness: harnesses map + default/overrides. claude_binary migrates
     # into harnesses['claude']['binary'] on load. Legacy settings.json keys
     # agents / agent_default / agent_overrides are dual-read in load().
+    # Per harness, optional ``remote_spawn`` is the local command placed in
+    # front of ssh for an interactive remote session (string, shlex-split).
+    # Absent → the adapter's remote_spawn_prefix. Present and empty → ssh alone.
     harnesses: dict = field(default_factory=dict)
     harness_default: str = 'claude'
     harness_overrides: dict = field(default_factory=dict)
@@ -712,8 +751,11 @@ class Settings:
             if not isinstance(sub, dict):
                 sub = {}
             prov = self.providers.get(pid)
-            models = ([m for m in prov.get('models', []) if isinstance(m, str)]
-                      if isinstance(prov, dict) else [])
+            # Preset gateways (OpenCode Go) count as having their known
+            # models even before the checkbox list is saved, so a tier pin
+            # to one of those ids survives reload.
+            from provider_apis import catalog_ids
+            models = catalog_ids(prov) if isinstance(prov, dict) else []
             new_sub = {}
             for tier in TIERS:
                 v = sub.get(tier, '')

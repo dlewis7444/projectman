@@ -25,6 +25,17 @@ from models import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _no_inherited_grok_env(monkeypatch):
+    """These tests pin what ProjectMan injects for a Grok spawn. pytest run
+    from inside a ProjectMan-spawned Grok session inherits GROK_HOME /
+    GROK_MODELS_BASE_URL / XAI_API_KEY from the shell, and the "native stays
+    native" assertions would read that as an injection."""
+    for name in list(os.environ):
+        if name.startswith(('GROK_', 'XAI_')):
+            monkeypatch.delenv(name, raising=False)
+
+
 def _provider(pid='ollama', base_url='http://localhost:11434', api_key='secret-key',
               models=None):
     return {
@@ -140,6 +151,27 @@ def test_provider_without_base_url_falls_back_native_with_reason():
     assert 'base_url' in reason
 
 
+def test_empty_catalog_falls_back_native_with_reason():
+    """No models → no BYOK blocks → grok runs its xAI sign-in and then sends
+    that session token to the provider (Z.AI, 2026-11-29: 401 on every
+    turn). Such a provider is unusable, same toast shape as a missing URL."""
+    s = Settings(providers=_provider(models=[]), provider_defaults={'grok': 'ollama'})
+    env, reason = build_grok_spawn_env(s, '/p')
+    assert env is None
+    assert reason is not None
+    assert 'Ollama' in reason
+    assert 'no models' in reason
+
+
+def test_empty_catalog_is_unusable_even_with_a_project_pin():
+    """A pin names -m but gets no BYOK block — it must not rescue the spawn."""
+    s = Settings(providers=_provider(models=[]), provider_defaults={'grok': 'ollama'},
+                 model_pins={'/p': 'qwen3.5:cloud'})
+    env, reason = build_grok_spawn_env(s, '/p')
+    assert env is None
+    assert 'no models' in reason
+
+
 # --- resolve_grok_model --------------------------------------------------------
 
 def test_resolve_native_pin_verbatim_and_no_pin_none():
@@ -205,7 +237,9 @@ def test_spawn_plan_custom_provider_env_and_model():
     assert plan.fallback_reason is None
 
 
-def test_spawn_plan_native_env_none():
+def test_spawn_plan_native_env_none(monkeypatch, tmp_path):
+    # Empty home: no prompt history, so continue stays grok -c.
+    monkeypatch.setattr('harnesses.native_grok_home', lambda: str(tmp_path))
     plan = _adapter().spawn_plan(Settings(), _proj(), 'continue')
     assert plan.env is None
     assert plan.fallback_reason is None
@@ -221,6 +255,36 @@ def test_spawn_plan_unusable_provider_falls_back_with_reason():
     assert plan.env is None
     assert plan.fallback_reason is not None
     assert 'base_url' in plan.fallback_reason
+
+
+def test_spawn_plan_empty_catalog_falls_back_without_model_flag():
+    s = Settings(providers=_provider(models=[]), provider_defaults={'grok': 'ollama'})
+    plan = _adapter().spawn_plan(s, _proj(), 'fresh')
+    assert plan.argv == ['grok']
+    assert plan.env is None
+    assert 'no models' in plan.fallback_reason
+
+
+def test_spawn_plan_empty_catalog_with_pin_keeps_pin_on_native():
+    """An unusable provider still names the catalog id (same rule as the
+    no-base_url fallback above): the pin rides -m while the env is native."""
+    s = Settings(providers=_provider(models=[]), provider_defaults={'grok': 'ollama'},
+                 model_pins={'/p': 'qwen3.5:cloud'})
+    plan = _adapter().spawn_plan(s, _proj(), 'fresh')
+    assert plan.argv == ['grok', '-m', 'qwen3.5:cloud']
+    assert plan.env is None
+    assert 'no models' in plan.fallback_reason
+
+
+def test_headless_and_zellij_empty_catalog_stay_native():
+    s = Settings(providers=_provider(models=[]), provider_defaults={'grok': 'ollama'})
+    plan = _adapter().headless_plan('scan', s, '/p')
+    assert 'GROK_MODELS_BASE_URL' not in plan.env
+    assert 'GROK_HOME' not in plan.env
+    assert '-m' not in plan.argv
+    env, reason = _adapter().zellij_spawn_env(s, _proj())
+    assert env is None
+    assert 'no models' in reason
 
 
 def test_spawn_plan_resume_mode_carries_provider_env_and_model():

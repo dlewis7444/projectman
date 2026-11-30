@@ -2,6 +2,7 @@ import os
 import json
 import subprocess
 from unittest.mock import patch, MagicMock
+from harnesses import with_harness_path
 from settings import Settings
 from paa_haiku import (
     _run_scan_model, _run_haiku, _parse_haiku_response,
@@ -50,8 +51,13 @@ def test_run_haiku_success():
     mock_run.assert_called_once()
     args = mock_run.call_args
     assert '--output-format' in args[0][0] or '--output-format' in str(args)
-    # Back-compat path (project_path=None): native inherit, bare tier alias
-    assert args.kwargs.get('env') is None
+    # Back-compat path (project_path=None): no provider env, bare tier alias.
+    # Child PATH still gets harness installer bins (systemd user PATH does not).
+    env = args.kwargs.get('env')
+    assert env is not None
+    assert 'ANTHROPIC_BASE_URL' not in env
+    assert 'ANTHROPIC_AUTH_TOKEN' not in env
+    assert env['PATH'] == with_harness_path()['PATH']
     assert '--model' in args[0][0]
     model_idx = args[0][0].index('--model')
     assert args[0][0][model_idx + 1] == 'haiku'
@@ -126,7 +132,7 @@ def test_run_scan_model_custom_provider_injects_env_and_resolves_tier():
 
 
 def test_run_scan_model_native_with_project_path_no_base_url():
-    """Native model_default + project_path: inherit env, bare tier alias."""
+    """Native model_default + project_path: no provider env, bare tier alias."""
     settings = Settings(paa_scan_model='sonnet')
     mock_result = MagicMock()
     mock_result.returncode = 0
@@ -137,11 +143,14 @@ def test_run_scan_model_native_with_project_path_no_base_url():
     args = mock_run.call_args
     argv = args[0][0]
     assert argv[argv.index('--model') + 1] == 'sonnet'
-    assert args.kwargs.get('env') is None
+    env = args.kwargs.get('env')
+    assert env is not None
+    assert 'ANTHROPIC_BASE_URL' not in env
+    assert env['PATH'] == with_harness_path()['PATH']
 
 
 def test_run_scan_model_unusable_provider_falls_back_native():
-    """Custom provider without base_url → native fallback (env None, bare tier)."""
+    """Custom provider without base_url → native fallback (no provider env)."""
     settings = Settings(
         providers={'bad': {'name': 'Bad', 'base_url': '', 'api_key': '',
                            'models': ['x']}},
@@ -157,7 +166,10 @@ def test_run_scan_model_unusable_provider_falls_back_native():
     args = mock_run.call_args
     argv = args[0][0]
     assert argv[argv.index('--model') + 1] == 'haiku'
-    assert args.kwargs.get('env') is None
+    env = args.kwargs.get('env')
+    assert env is not None
+    assert 'ANTHROPIC_BASE_URL' not in env
+    assert env['PATH'] == with_harness_path()['PATH']
 
 
 def test_check_semantic_staleness_passes_project_path_to_scan(tmp_path):

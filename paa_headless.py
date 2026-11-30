@@ -269,6 +269,19 @@ def _result_from_completed(stdout, returncode, parse_fn):
     return HeadlessResult(text=None, error='parse returned non-HeadlessResult')
 
 
+def _child_env(plan):
+    """Env for the headless child.
+
+    Installer bins (``~/.grok/bin`` and the rest of ``HARNESS_USER_BIN_DIRS``)
+    are often only on an interactive shell PATH. The Telegram user service
+    is started by systemd with ``PATH=/usr/local/bin:/usr/bin``, so a bare
+    ``grok`` raises FileNotFoundError. Same prepend ``TerminalView`` applies
+    at VTE spawn. ``plan.env is None`` means inherit, then prepend — the
+    child has to see that PATH, so this never returns None.
+    """
+    return with_harness_path(plan.env)
+
+
 def run_headless(plan: HeadlessPlan | None, parse_fn, *, settings=None) -> HeadlessResult:
     """Execute a ``HeadlessPlan`` and normalize via *parse_fn*.
 
@@ -296,7 +309,7 @@ def run_headless(plan: HeadlessPlan | None, parse_fn, *, settings=None) -> Headl
             timeout=plan.timeout,
             cwd=cwd,
             stdin=subprocess.DEVNULL,
-            env=plan.env,
+            env=_child_env(plan),
         )
     except subprocess.TimeoutExpired:
         return HeadlessResult(text=None, error='timeout')
@@ -330,7 +343,7 @@ def run_headless_cancellable(plan: HeadlessPlan | None, parse_fn, *,
             text=True,
             cwd=cwd,
             stdin=subprocess.DEVNULL,
-            env=plan.env,
+            env=_child_env(plan),
         )
     except FileNotFoundError as exc:
         return HeadlessResult(text=None, error=f'not found: {exc}')

@@ -8,7 +8,7 @@ the probe is exercised without a live endpoint.
 """
 import io
 
-from models import list_provider_models, normalize_model_id
+from models import list_provider_models, normalize_model_id, probe_provider_models
 
 
 class _FakeResp:
@@ -68,6 +68,21 @@ def test_1m_suffix_helpers():
 
 # --- /v1/models (Anthropic-compatible) ---------------------------------------
 
+def test_probe_names_its_user_agent(monkeypatch):
+    """opencode.ai 403s the default Python-urllib agent (Cloudflare 1010)."""
+    seen = {}
+
+    def fake_urlopen(req, timeout=None):
+        seen['ua'] = req.get_header('User-agent')
+        return _FakeResp(b'{"data":[{"id":"kimi-k3"}]}')
+
+    monkeypatch.setattr('urllib.request.urlopen', fake_urlopen)
+    offered = list_provider_models(
+        {'base_url': 'https://opencode.ai/inference/go', 'api_key': 'k'})
+    assert offered == {'kimi-k3'}
+    assert seen['ua'] == 'ProjectMan'
+
+
 def test_v1_models_anthropic(monkeypatch):
     body = b'{"data":[{"id":"claude-opus-4-8"},{"id":"claude-sonnet-4-6"}]}'
     _patch_open(monkeypatch, {'/v1/models': body})
@@ -121,6 +136,100 @@ def test_v1_models_empty_data_falls_through_to_tags(monkeypatch):
 
 
 # --- bad provider shape → None (no network attempted) ------------------------
+
+def test_versioned_openai_base_lists_models_without_extra_v1(monkeypatch):
+    """Z.AI's coding root already ends in /v4. The catalog is /models."""
+    seen = []
+
+    def fake_urlopen(req, timeout=None):
+        seen.append((
+            req.full_url,
+            req.get_header('Authorization'),
+            req.get_header('X-api-key'),
+            req.get_header('User-agent'),
+        ))
+        return _FakeResp(
+            b'{"object":"list","data":[{"id":"glm-5.4"},{"id":"glm-5.3"}]}')
+
+    monkeypatch.setattr('urllib.request.urlopen', fake_urlopen)
+    offered = list_provider_models({
+        'base_url': 'https://api.z.ai/api/coding/paas/v4/',
+        'api_key': 'secret-key',
+    })
+    assert offered == {'glm-5.4', 'glm-5.3'}
+    assert seen == [(
+        'https://api.z.ai/api/coding/paas/v4/models',
+        'Bearer secret-key',
+        'secret-key',
+        'ProjectMan',
+    )]
+
+
+def test_versioned_models_404_falls_through_to_v1(monkeypatch):
+    from urllib.error import HTTPError
+
+    def fake_urlopen(req, timeout=None):
+        url = req.full_url
+        if url.endswith('/v4/models'):
+            raise HTTPError(url, 404, 'missing', hdrs=None, fp=io.BytesIO(b''))
+        if url.endswith('/v1/models'):
+            return _FakeResp(b'{"data":[{"id":"glm-5.4"}]}')
+        raise AssertionError(url)
+
+    monkeypatch.setattr('urllib.request.urlopen', fake_urlopen)
+    offered = list_provider_models({
+        'base_url': 'https://api.z.ai/api/coding/paas/v4',
+        'api_key': 'k',
+    })
+    assert offered == {'glm-5.4'}
+
+
+def test_responses_catalog_reads_slug(monkeypatch):
+    def fake_urlopen(req, timeout=None):
+        assert req.full_url == 'https://api.z.ai/api/v1/models'
+        return _FakeResp(b'{"models":[{"slug":"glm-5.4"},{"slug":"glm-5.3"}]}')
+
+    monkeypatch.setattr('urllib.request.urlopen', fake_urlopen)
+    offered = list_provider_models({
+        'base_url': 'https://api.z.ai/api/v1',
+        'api_key': 'k',
+    })
+    assert offered == {'glm-5.4', 'glm-5.3'}
+
+
+def test_probe_reports_rejected_api_key(monkeypatch):
+    from urllib.error import HTTPError
+
+    def fake_urlopen(req, timeout=None):
+        raise HTTPError(req.full_url, 401, 'no', hdrs=None, fp=io.BytesIO(b'{}'))
+
+    monkeypatch.setattr('urllib.request.urlopen', fake_urlopen)
+    ids, reason = probe_provider_models({
+        'base_url': 'https://api.z.ai/api/coding/paas/v4',
+        'api_key': 'nope',
+    })
+    assert ids is None
+    assert reason == 'the API key was rejected'
+
+
+def test_probe_does_not_retry_a_dead_host(monkeypatch):
+    import socket
+    import urllib.error
+    calls = []
+
+    def fake_urlopen(req, timeout=None):
+        calls.append(req.full_url)
+        raise urllib.error.URLError(socket.timeout('timed out'))
+
+    monkeypatch.setattr('urllib.request.urlopen', fake_urlopen)
+    ids, reason = probe_provider_models({
+        'base_url': 'https://api.z.ai/api/coding/paas/v4',
+        'api_key': 'k',
+    })
+    assert ids is None
+    assert reason == 'the server did not answer in time'
+    assert calls == ['https://api.z.ai/api/coding/paas/v4/models']
+
 
 def test_missing_base_url_returns_none(monkeypatch):
     # If a request were made, AssertionError would fire — proving none was.

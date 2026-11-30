@@ -318,6 +318,15 @@ class PAACardWindow(Adw.Window):
             except Exception:
                 pass
         self._spawn_vte_child(argv, env, paa_dir)
+        try:
+            from paa_snapshot import refresh_paa_snapshot
+            refresh_paa_snapshot(self._settings.resolved_projects_dir)
+        except Exception as exc:
+            try:
+                from debug_log import debug_log
+                debug_log(self._settings, f'paa snapshot refresh failed: {exc}')
+            except Exception:
+                pass
 
     def _spawn_vte_child(self, argv, env, cwd):
         """DIY fork+exec — same pidfd contract as TerminalView._spawn.

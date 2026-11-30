@@ -57,4 +57,4 @@ Use a running log format (newest entries at the bottom).
 | paa-journal.md | root | PAA/User | Persistent session journal. Never overwritten by PM. |
 | AGENTS-SUPPLEMENT.md | .system/ | ProjectMan | Capabilities, journal protocol, file layout. Overwritten each launch. |
 | gather-context.sh | .system/ | ProjectMan | Generates project-snapshot.md. Overwritten each launch. |
-| project-snapshot.md | .system/ | gather-context.sh | Current project listing with git/status/history info. |
+| project-snapshot.md | .system/ | gather-context.sh | Snapshot is still produced through gather-context.sh, which now runs paa_snapshot.py. |

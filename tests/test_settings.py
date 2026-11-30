@@ -4,9 +4,36 @@ import pytest
 from settings import Settings, DEFAULT_SETTINGS_PATH
 
 
+def test_ntfy_publish_url():
+    from settings import ntfy_publish_url
+    assert ntfy_publish_url('', 'mytopic') == 'https://ntfy.sh/mytopic'
+    assert ntfy_publish_url('https://ntfy.example.com/', 'my-topic_1') == (
+        'https://ntfy.example.com/my-topic_1')
+    assert ntfy_publish_url('https://ntfy.example.com', '') is None
+    assert ntfy_publish_url('https://ntfy.example.com', '../etc') is None
+    assert ntfy_publish_url('https://ntfy.example.com', 'has space') is None
+    assert ntfy_publish_url('ftp://ntfy.example.com', 'abc') is None
+    assert ntfy_publish_url('https://user:pw@ntfy.example.com', 'abc') is None
+    assert ntfy_publish_url('https://ntfy.example.com/extra', 'abc') is None
+    assert ntfy_publish_url('not a url', 'abc') is None
+
+
+def test_ntfy_server_roundtrip(tmp_path):
+    path = str(tmp_path / 'settings.json')
+    s = Settings(ntfy_enabled=True, ntfy_server='https://ntfy.example.com',
+                 ntfy_topic='labtopic')
+    s.save(path)
+    loaded = Settings.load(path)
+    assert loaded.ntfy_server == 'https://ntfy.example.com'
+    assert loaded.ntfy_topic == 'labtopic'
+    assert loaded.ntfy_enabled is True
+
+
 def test_defaults():
     s = Settings()
     assert s.projects_dir == '~/.ProjectMan/projects'
+    assert s.ntfy_server == 'https://ntfy.sh'
+    assert s.ntfy_topic == ''
     assert s.claude_binary == ''
     assert s.resume_projects is True
     assert 'resume_last_project' not in Settings.__dataclass_fields__

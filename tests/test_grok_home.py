@@ -135,6 +135,27 @@ def test_ensure_grok_home_idempotent_and_preserves_grok_files(fake_home):
     assert pathlib.Path(home, 'sessions').is_dir()
 
 
+def test_ensure_grok_home_removes_stray_xai_session(fake_home):
+    """The home must stay sessionless: an auth.json grok wrote after its own
+    xAI sign-in outranks XAI_API_KEY for any model without a BYOK block
+    (Z.AI, 2026-11-29 — that token went to api.z.ai). Only the managed
+    home's file goes; the native ~/.grok is never touched."""
+    home = ensure_grok_home('ollama', _PROV)
+    pathlib.Path(home, 'auth.json').write_text('{"key": "sentinel"}')
+    pathlib.Path(home, 'auth.json.lock').write_text('')
+    native = fake_home / '.grok'
+    native.mkdir()
+    (native / 'auth.json').write_text('{"key": "native"}')
+
+    assert ensure_grok_home('ollama', _PROV) == home
+
+    assert not pathlib.Path(home, 'auth.json').exists()
+    assert pathlib.Path(home, 'auth.json.lock').exists()
+    assert (native / 'auth.json').read_text() == '{"key": "native"}'
+    # Absent on the next run: still a no-op that leaves the home as is.
+    assert ensure_grok_home('ollama', _PROV) == home
+
+
 def test_ensure_grok_home_rewrites_on_catalog_change(fake_home):
     home = ensure_grok_home('ollama', _PROV)
     pathlib.Path(home, 'agent_id').write_text('agent-1')

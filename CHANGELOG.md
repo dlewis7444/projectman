@@ -2,6 +2,77 @@
 
 All notable changes to ProjectMan will be documented in this file.
 
+## [1.7.3] - 2026-11-29
+
+### Added
+- **Per-harness remote spawn.** Settings → Harnesses has a Remote spawn field
+  for each harness (`harnesses.<id>.remote_spawn` in settings.json). It is
+  the command run on this computer in front of `ssh` when that harness starts
+  on a remote host. Grok Build's built-in value is `grok wrap`, so
+  highlight-to-copy reaches this computer's clipboard. Other harnesses
+  default to `ssh` alone. Clear the field and Apply to turn a prefix off.
+  Health checks and session listing stay plain `ssh`.
+
+### Changed
+- PAA Telegram `/unlock rw` accepts windows up to 99999 seconds (was 86400).
+  The read-only ceiling (999999) is unchanged.
+
+### Fixed
+- Reopening a project resumes the Grok session that last received a prompt.
+  `grok -c` was reopening an older session: after a new conversation is
+  started inside a process that first loaded an older one, shutdown writes
+  the older session's last-active time later, and the next `-c` follows
+  that stamp.
+- OpenCode status dots work again. opencode 2.x rejects the V1-style plugin
+  entrypoint at load, so the status bridge never registered. It is ported
+  to the V2 plugin API (default export, `ctx.event.subscribe`, tool and
+  permission hooks), with the `session.execution.*` events mapped to the
+  sidebar states.
+- OpenCode status dots no longer change color together. Every project's
+  session shares one event bus; a plugin instance now writes only its own
+  dot, and only for an event that carries its directory or a session id it
+  has mapped to that directory.
+- Picking **Grok (native)** in a project's Provider submenu pins explicit
+  native. It used to clear the per-project override, so with a custom Grok
+  harness default the pick fell back to that provider and nothing visibly
+  changed.
+- The PAA Telegram bot can start `grok` again. Headless children now get the
+  harness installer directories (`~/.grok/bin` and the rest) prepended to
+  `PATH`; the systemd user service starts with `/usr/local/bin:/usr/bin`, so
+  every post-unlock turn had failed with `grok` not found.
+- **Ntfy on Done** stays in the project right-click menu after a sidebar
+  rebuild, and a checked project stays checked.
+- Settings → Notifications has a **Server** field. Session-done alerts post
+  to that ntfy server (default `https://ntfy.sh`) and the topic.
+- Opening PAA Chat / Discuss no longer waits on project-snapshot generation on the UI thread.
+- The provider editor's server model list names its HTTP client. OpenCode Go's
+  catalog answers 403 to Python's default user agent, so the picker stayed empty.
+- A base URL that already includes a version (Z.AI coding is
+  `…/paas/v4`) is asked for `/models`, with the API key as a bearer token.
+  The old request appended `/v1/models` and the catalog 404'd. The Base URL
+  checkmark reports whether that list answered. A failed server-model check
+  stays one row instead of adding another copy each time it is opened.
+- Opening a `file://~/…` link from a terminal (Open URL or Ctrl-click) expands
+  the tilde. Gio treated `~` as a hostname and did not open the file.
+- A provider can name a path per API family under its gateway root. OpenCode
+  Go then sends Claude to `/anthropic` and Grok to `/openai/v1`, and each
+  harness only sees models that speak its API. Ollama and Kimi keep their
+  current URLs.
+- Grok requests to an OpenCode inference host send `x-opencode-session`.
+  Go was answering 400 MissingSessionID without it. The id is the resumed
+  Grok session when there is one, otherwise a new id for that process.
+- Those same Grok calls go through a loopback forwarder that drops
+  `model_id` (and reasoning fields) from chat messages. Go's upstream
+  answers 400 unsupported_parameter when Grok replays them. Each harness
+  turns this on from the provider's Harness requests settings. OpenCode Go
+  presets Grok on. An empty compat map turns it off.
+- Grok Build on a custom provider that lists no models starts on the native
+  backend with a notice instead. Grok's key for a custom endpoint rides a
+  per-model block, and an empty model list writes none: grok ran its xAI
+  sign-in, then sent that xAI session token to the provider, which answered
+  401 on every turn (Z.AI). Each spawn also removes a cached xAI session
+  (`auth.json`) from the managed home, so the home stays sessionless.
+
 ## [1.7.1] - 2026-10-17
 
 ### Changed
