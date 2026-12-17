@@ -2,6 +2,18 @@
 
 All notable changes to ProjectMan will be documented in this file.
 
+## [1.7.4] - 2026-12-17
+
+### Fixed
+- OpenCode no longer freezes ProjectMan while a session is streaming. The
+  status bridge rewrote the project's status file on every text and reasoning
+  token, and the status watcher rescanned every status file on the UI thread
+  for each rewrite (then scheduled another full rescan). The bridge now writes
+  only when the dot state changes (`working`, `waiting`, or `done`). The
+  watcher reloads immediately on the first change, then at most once more
+  every 200 ms while events keep arriving, and it skips the sidebar refresh
+  when that visible state did not change.
+
 ## [1.7.3] - 2026-11-29
 
 ### Added

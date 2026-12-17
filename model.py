@@ -82,6 +82,14 @@ class StatusSnapshot:
 # permission prompt is on screen waiting for the human.
 PHASE_WAITING_THRESHOLD = 10.0
 
+# Minimum gap between status-directory rescans triggered by the file monitor.
+# A streaming OpenCode session rewrites one status file many times a second,
+# and each inotify event used to rescan every status file on the GTK thread
+# and arm another rescan. One immediate rescan, then at most one more per
+# this interval while events keep arriving, is enough for the dot to follow
+# working / waiting / done.
+STATUS_RELOAD_COALESCE_SEC = 0.2
+
 
 class ProjectStore:
     def __init__(self, settings):
@@ -260,6 +268,16 @@ class StatusWatcher(GObject.GObject):
         # it, and a timer whose generation is stale dies silently (no emit) —
         # so re-publishes never stack duplicate re-emits.
         self._phase_gen = 0
+        # File-monitor coalesce. ``_status_dirty`` is set when an event arrives
+        # during the quiet gap; ``_status_coalesce_pending`` means a gap timer
+        # is already armed, so further events must not start another one.
+        self._status_dirty = False
+        self._status_coalesce_pending = False
+        # Signature last given to ``status-changed``. None until the first
+        # successful scan so startup still notifies. Stored rather than
+        # recomputed: the F11 promotion flips the visible state from the clock
+        # alone, and a rescan at that moment must still emit.
+        self._emitted_signature = None
 
     @staticmethod
     def _glib_schedule(seconds, callback):
@@ -288,15 +306,55 @@ class StatusWatcher(GObject.GObject):
         self._reload()
 
     def _on_changed(self, monitor, file, other_file, event_type):
-        if event_type in (Gio.FileMonitorEvent.CHANGED,
-                          Gio.FileMonitorEvent.CREATED,
-                          Gio.FileMonitorEvent.DELETED):
-            self._reload()
-            GLib.timeout_add(800, self._delayed_poll)
+        if event_type not in (Gio.FileMonitorEvent.CHANGED,
+                              Gio.FileMonitorEvent.CREATED,
+                              Gio.FileMonitorEvent.DELETED):
+            return
+        # CHANGES_DONE_HINT is the trailing half of the same write. Reloading
+        # for it, and arming a fresh timer per event, is what turned a token
+        # stream into a permanent main-thread rescan.
+        self._status_dirty = True
+        if self._status_coalesce_pending:
+            return
+        self._flush_status()
 
-    def _delayed_poll(self):
+    def _flush_status(self):
+        """Rescan once, then ignore further monitor events for the coalesce gap.
+
+        Events that arrive during the gap set ``_status_dirty`` so the gap
+        timer performs one trailing rescan. A state change that lands in the
+        gap is not dropped on the floor when the stream then goes quiet.
+        """
+        self._status_coalesce_pending = True
+        self._status_dirty = False
         self._reload()
-        return False  # don't repeat
+        self._schedule(STATUS_RELOAD_COALESCE_SEC, self._cooldown_done)
+
+    def _cooldown_done(self):
+        self._status_coalesce_pending = False
+        if self._status_dirty:
+            self._flush_status()
+        return False
+
+    def _visible_signature(self, status):
+        """What a sidebar refresh would actually see.
+
+        ``ts`` and ``event`` change on every token rewrite while the dot stays
+        ``working``. Comparing those would repaint the sidebar for no visible
+        change. Effective state covers the F11 working→waiting promotion, so
+        the phase timer's rescan still emits when the dot color changes.
+        """
+        items = []
+        for key, snap in status.items():
+            items.append((
+                key,
+                self._effective_state(snap),
+                snap.session,
+                snap.phase,
+                snap.phase_ts,
+            ))
+        items.sort(key=lambda item: item[0])
+        return tuple(items)
 
     def _reload(self):
         new_status = {}
@@ -357,9 +415,12 @@ class StatusWatcher(GObject.GObject):
                     continue
         if not scanned_any:
             return  # both dirs gone/unreadable — keep previous status
+        new_sig = self._visible_signature(new_status)
         self._status = new_status
         self._arm_phase_timer(new_status)
-        self.emit('status-changed')
+        if new_sig != self._emitted_signature:
+            self._emitted_signature = new_sig
+            self.emit('status-changed')
 
     # --- F11: phase aging (working→waiting promotion) ----------------------
 

@@ -17,6 +17,11 @@ writes one JSON file per working directory under `~/.ProjectMan/status/`:
 `idle` / `stopped` are not written here — ProjectMan derives them from process
 and zellij liveness.
 
+A repeat of the same state does not rewrite the file. Streaming events
+(`session.text.delta`, `session.reasoning.delta`, and the other per-token
+signals) leave the dot on `working`; writing each one froze ProjectMan's UI
+thread. The next write happens when the state actually changes.
+
 | opencode signal | class | ProjectMan state |
 |---|---|---|
 | `session.idle`, `session.compacted`, `session.status` indicating idle | idle | `done` (stamps the sticky window) |

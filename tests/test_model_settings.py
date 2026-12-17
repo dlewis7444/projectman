@@ -4,7 +4,7 @@ import time
 import pytest
 import gi
 gi.require_version('Gtk', '4.0')
-from gi.repository import GLib
+from gi.repository import Gio, GLib
 from settings import Settings
 from model import ProjectStore, ProjectsWatcher, StatusWatcher, Project
 
@@ -336,6 +336,93 @@ def test_dual_watch_both_dirs_gone_keeps_previous(tmp_path, monkeypatch):
     monkeypatch.setattr(model, 'STATUS_DIR', str(tmp_path / 'gone2'))
     w._reload()
     assert key in w._status   # previous status retained
+
+
+def test_status_monitor_events_coalesce_and_keep_a_trailing_rescan(tmp_path, monkeypatch):
+    """A burst of CHANGED events rescans once immediately, and a change that
+    arrives during the quiet gap is picked up by the single trailing rescan.
+
+    This is the OpenCode token-stream freeze: two CHANGED events per write,
+    many writes per second, used to rescan every status file on each event
+    and arm another 800 ms rescan per event.
+    """
+    import model
+    monkeypatch.setattr(model, 'STATUS_DIR', str(tmp_path))
+    monkeypatch.setattr(model, 'LEGACY_STATUS_DIR', str(tmp_path / 'legacy-missing'))
+    proj_path = '/tmp/coalesce-proj'
+    key = os.path.realpath(proj_path)
+
+    def write(state, ts, event):
+        (tmp_path / 'p.json').write_text(json.dumps({
+            'state': state, 'event': event, 'cwd': proj_path,
+            'ts': ts, 'session': 'ses',
+        }))
+
+    write('working', 1, 'session.execution.started')
+    sched = _FakeScheduler()
+    w = StatusWatcher(schedule_fn=sched)
+    reloads = []
+    original = w._reload
+
+    def counted():
+        reloads.append(1)
+        original()
+
+    w._reload = counted
+    changed = Gio.FileMonitorEvent.CHANGED
+    w._on_changed(None, None, None, changed)
+    w._on_changed(None, None, None, changed)
+    w._on_changed(None, None, None, Gio.FileMonitorEvent.CHANGES_DONE_HINT)
+    assert reloads == [1]
+    assert w._status[key].state == 'working'
+    assert len(sched.calls) == 1
+    delay, callback = sched.calls[0]
+    assert delay == model.STATUS_RELOAD_COALESCE_SEC
+
+    # A real state change during the gap must not be dropped when the
+    # stream then goes quiet. It waits for the one trailing rescan.
+    write('done', 2, 'session.execution.succeeded')
+    w._on_changed(None, None, None, changed)
+    assert reloads == [1]
+    assert callback() is False
+    assert reloads == [1, 1]
+    assert w._status[key].state == 'done'
+    # The trailing rescan arms the next quiet gap, and that gap finds
+    # nothing new, so it does not rescan again.
+    assert len(sched.calls) == 2
+    assert sched.calls[1][1]() is False
+    assert reloads == [1, 1]
+
+
+def test_reload_skips_emit_when_only_token_fields_change(tmp_path, monkeypatch):
+    """Rewriting ts/event while state stays working must not signal the sidebar."""
+    import model
+    monkeypatch.setattr(model, 'STATUS_DIR', str(tmp_path))
+    monkeypatch.setattr(model, 'LEGACY_STATUS_DIR', str(tmp_path / 'legacy-missing'))
+    proj_path = '/tmp/emit-skip'
+    (tmp_path / 'p.json').write_text(json.dumps({
+        'state': 'working', 'event': 'session.execution.started',
+        'cwd': proj_path, 'ts': 1, 'session': 'ses',
+    }))
+    w = StatusWatcher()
+    emits = []
+    w.connect('status-changed', lambda *_: emits.append(1))
+    w._reload()
+    assert emits == [1]
+    (tmp_path / 'p.json').write_text(json.dumps({
+        'state': 'working', 'event': 'session.text.delta',
+        'cwd': proj_path, 'ts': 999, 'session': 'ses',
+    }))
+    w._reload()
+    assert emits == [1]
+    (tmp_path / 'p.json').write_text(json.dumps({
+        'state': 'done', 'event': 'session.execution.succeeded',
+        'cwd': proj_path, 'ts': 1000, 'session': 'ses',
+    }))
+    w._reload()
+    assert emits == [1, 1]
+    assert w.get_project_status(Project(
+        name='emit-skip', path=os.path.realpath(proj_path))) == 'done'
 
 
 def test_status_watcher_start_monitors_both_dirs(tmp_path, monkeypatch):

@@ -164,10 +164,18 @@ export default {
     // surfaces here instead of silently dropping dots.
     const loggedUnknown = new Set()
 
+    // Last state successfully written by this instance. OpenCode emits
+    // session.text.delta / session.reasoning.delta once per token, and both
+    // tabs of one project share this file. Rewriting it on every token makes
+    // ProjectMan rescan the status directory on the GTK thread until the
+    // window stops answering. The dot only moves when `state` changes.
+    let lastWrittenState = null
+
     function write(state, event, session) {
       // Hard guard: an empty slug means cwd degenerated to "/" or "" — a bare
       // ".json" would be unmappable garbage. Never write it.
       if (!ownSlug) return
+      if (state === lastWrittenState) return
       try {
         fs.mkdirSync(STATUS_DIR, { recursive: true })
         fs.writeFileSync(
@@ -180,13 +188,16 @@ export default {
             session: session || projectSession,
           })
         )
+        lastWrittenState = state
       } catch (_) {
-        // Never throw into opencode's event loop.
+        // Never throw into opencode's event loop. Leave lastWrittenState
+        // unset so the next event retries the write.
       }
     }
 
     function remove() {
       if (!ownSlug) return // same empty-slug guard as write()
+      lastWrittenState = null
       try {
         fs.unlinkSync(slugPath)
       } catch (e) {
